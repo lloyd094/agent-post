@@ -1,0 +1,15 @@
+services:
+  post:
+    build: .
+    container_name: agent-post
+    restart: unless-stopped
+    ports:
+      - "8760:8760"
+    volumes:
+      - ./data:/data
+    environment:
+      DATA: /data
+      TZ: America/Los_Angeles
+      POST_MODE: allow          # global default within the fleet; explicit deny rules override
+      RESIDENTS: atlas,rook,bishop,rae,lumi,puck,cove   # boxes boot-minted if missing (keys → data/keys.json)
+      POST_TOKEN: ${POST_TOKEN:?set POST_TOKEN in .env (openssl rand -hex 32)}
