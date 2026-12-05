@@ -1,0 +1,823 @@
+"""post_app.py — the Agent Post (v1): a self-hosted post office for agents.
+
+Own sqlite, own port (POST_PORT default 8760), own deploys. Store-and-forward:
+the post NEVER injects into an agent's turn — boxes are read on request (REST
+or MCP), noticing is the harness's job (long-poll / cron).
+
+Surfaces:
+  POST /api/send        agent lane (X-Post-Key): to a box, comma list, or @group;
+                        fan-out materializes one row per recipient; route rules
+                        checked both sides; denials bounce with a reason + audit
+  GET  /api/inbox       read mail (?unseen=1, ?wait=N long-poll 0-300s)
+  POST /api/ack         mark acked ({ids:[..]} or {all:true})
+  GET  /healthz
+  GET  /admin*          Chris's seat (POST_TOKEN): boxes (mint/revoke), routes
+                        (effective matrix + rules), groups, audit, message threads
+  POST /api/admin/*     same via X-Post-Token header for rollout scripts
+
+Sender identity is stamped by the server from the key — clients cannot forge it.
+Audit rows: allow|deny|viewed|changed. Mail + audit retained 90 days.
+Env: DATA=/data, POST_PORT=8760, POST_TOKEN (admin), RESIDENTS (boot-mint),
+POST_MODE=allow (global default within the fleet), RETENTION_DAYS=90.
+"""
+
+from __future__ import annotations  # local python 3.9 host; container image is 3.12
+
+import asyncio
+import hashlib
+import html
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+DATA = Path(os.environ.get("DATA", "data"))
+DB_PATH = Path(os.environ.get("POST_DB", DATA / "post.db"))
+KEYS_FILE = Path(os.environ.get("POST_KEYS", DATA / "keys.json"))
+PORT = int(os.environ.get("POST_PORT", "8760"))
+POST_TOKEN = os.environ.get("POST_TOKEN", "")
+POST_COOKIE = "chris_post"
+POST_MODE = os.environ.get("POST_MODE", "allow")
+RESIDENTS = [s.strip() for s in os.environ.get("RESIDENTS", "").split(",") if s.strip()]
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "90"))
+BODY_MAX = 32 * 1024
+SUBJECT_MAX = 200
+WAIT_MAX = 300
+ACCENT = "#fa5d00"
+
+TS_FMT = "%Y-%m-%dT%H:%M:%S"
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def disp(ts: int) -> str:
+    return time.strftime("%m-%d %H:%M", time.localtime(ts))
+
+
+# ---------- db ----------
+
+def db() -> sqlite3.Connection:
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    return con
+
+
+DDL = """
+CREATE TABLE IF NOT EXISTS agents(
+  name TEXT PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL,
+  host TEXT DEFAULT '', created_at INTEGER);
+CREATE TABLE IF NOT EXISTS routes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, peer TEXT NOT NULL,
+  direction TEXT NOT NULL CHECK(direction IN ('send','receive')),
+  verdict TEXT NOT NULL CHECK(verdict IN ('allow','deny')),
+  reason TEXT DEFAULT '', changed_at INTEGER);
+CREATE TABLE IF NOT EXISTS groups_(name TEXT PRIMARY KEY, created_at INTEGER);
+CREATE TABLE IF NOT EXISTS members(
+  grp TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(grp, name));
+CREATE TABLE IF NOT EXISTS messages(
+  id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
+  subject TEXT DEFAULT '', body TEXT NOT NULL, thread_id TEXT NOT NULL,
+  reply_to TEXT DEFAULT '', created_at INTEGER, acked_at INTEGER);
+CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, acked_at);
+CREATE INDEX IF NOT EXISTS idx_thread ON messages(thread_id);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT,
+  sender TEXT, recipient TEXT, verdict TEXT, reason TEXT DEFAULT '');
+"""
+
+
+def audit(con: sqlite3.Connection, actor: str, sender: str, recipient: str,
+          verdict: str, reason: str = "") -> None:
+    con.execute("INSERT INTO audit(at,actor,sender,recipient,verdict,reason) VALUES(?,?,?,?,?,?)",
+                (now(), actor, sender, recipient, verdict, reason))
+
+
+def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    con = db()
+    con.executescript(DDL)
+    con.commit()
+    con.close()
+
+
+def _write_keys(new: dict) -> None:
+    """keys.json = the receipt drawer for minted keys (shown once per mint)."""
+    store: dict = {}
+    if KEYS_FILE.exists():
+        try:
+            store = json.loads(KEYS_FILE.read_text())
+        except (OSError, ValueError):
+            store = {}
+    store.update(new)
+    KEYS_FILE.write_text(json.dumps(store, indent=2))
+    try:
+        KEYS_FILE.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _mint(con: sqlite3.Connection, name: str, host: str = "") -> str:
+    """Create a box; return the raw key (also appended to keys.json)."""
+    key = secrets.token_hex(32)
+    con.execute("INSERT INTO agents(name,key_hash,host,created_at) VALUES(?,?,?,?)",
+                (name, hashlib.sha256(key.encode()).hexdigest(), host, now()))
+    _write_keys({name: key})
+    return key
+
+
+def seed_residents() -> None:
+    """Idempotent boot mint for the fleet list; mints only missing boxes."""
+    if not RESIDENTS:
+        return
+    con = db()
+    minted = [n for n in RESIDENTS if not con.execute(
+        "SELECT 1 FROM agents WHERE name=?", (n,)).fetchone()]
+    for n in minted:
+        _mint(con, n)
+    con.commit()
+    con.close()
+    if minted:
+        print(f"post: minted boxes {','.join(minted)} (keys in {KEYS_FILE})", flush=True)
+
+
+# ---------- agent auth + routing ----------
+
+def agent_by_key(x_post_key: str) -> str | None:
+    if not x_post_key:
+        return None
+    h = hashlib.sha256(x_post_key.encode()).hexdigest()
+    con = db()
+    row = con.execute("SELECT name FROM agents WHERE key_hash=?", (h,)).fetchone()
+    con.close()
+    return row["name"] if row else None
+
+
+def _rule_matches(peer: str, sender: str) -> bool:
+    """Does rule's peer pattern match this peer/sender name? exact > @group > *."""
+    if peer == "*":
+        return True
+    if peer.startswith("@"):
+        con = db()
+        hit = con.execute("SELECT 1 FROM members WHERE grp=? AND name=?",
+                          (peer[1:], sender)).fetchone()
+        con.close()
+        return bool(hit)
+    return peer == sender
+
+
+def best_rule(owner: str, direction: str, other: str) -> sqlite3.Row | None:
+    """Most specific rule (exact > @group > *) for owner+direction vs other."""
+    con = db()
+    rows = con.execute("SELECT * FROM routes WHERE owner=? AND direction=? ORDER BY id",
+                       (owner, direction)).fetchall()
+    con.close()
+    best, best_rank = None, 99
+    for r in rows:
+        if not _rule_matches(r["peer"], other):
+            continue
+        rank = 2 if r["peer"] == "*" else 1 if r["peer"].startswith("@") else 0
+        if rank < best_rank:
+            best, best_rank = r, rank
+    return best
+
+
+def check_route(sender: str, recipient: str) -> tuple[bool, str]:
+    """Both sides: sender's send rule + recipient's receive rule. Deny wins ties."""
+    for who in (sender, recipient):
+        con = db()
+        exists = con.execute("SELECT 1 FROM agents WHERE name=?", (who,)).fetchone()
+        con.close()
+        if not exists:
+            return False, f"no such box: {who}"
+    for owner, direction, other in ((sender, "send", recipient),
+                                    (recipient, "receive", sender)):
+        r = best_rule(owner, direction, other)
+        v = r["verdict"] if r else POST_MODE
+        if v == "deny":
+            src = r["peer"] if r else "*"
+            why = r["reason"] if (r and r["reason"]) else "no reason given"
+            return False, f"{owner} blocks {direction} { 'to' if direction=='send' else 'from' } {other} ({src}): {why}"
+    return True, ""
+
+
+def _expand_target(target: str) -> list[str]:
+    """'name' -> [name]; '@g' -> member list. Raises ValueError on unknown."""
+    if target.startswith("@"):
+        con = db()
+        rows = [r["name"] for r in con.execute("SELECT name FROM members WHERE grp=?",
+                                               (target[1:],))]
+        con.close()
+        if not rows:
+            raise ValueError(f"no such group or empty group: {target}")
+        return rows
+    return [target]
+
+
+# ---------- chrome ----------
+
+def esc(v) -> str:
+    return html.escape(str(v if v is not None else ""), quote=True)
+
+
+def page(title: str, body: str, nav_active: str = "") -> str:
+    tabs = [("boxes", "boxes", "/admin"), ("routes", "routes", "/admin/routes"),
+            ("groups", "groups", "/admin/groups"), ("audit", "audit", "/admin/audit"),
+            ("mail", "mail", "/admin/messages")]
+    bar = " ".join(
+        f'<a class="{"act" if key == nav_active else ""}" href="{href}">{label}</a>'
+        for key, label, href in tabs)
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{esc(title)} — agent post</title><style>
+body{{background:#fff8f1;color:#2e2a24;font:16px/1.5 -apple-system,'Helvetica Neue',Segoe UI,sans-serif;margin:26px auto;max-width:860px;padding:0 18px}}
+h1{{font-size:1.25rem;margin:0}} h1 .p{{color:{ACCENT}}}
+.sub{{color:#8a8378;font-size:.85rem;margin:.15rem 0 1rem}}
+nav a{{margin-right:12px;color:#6d675d;text-decoration:none;font-size:.9rem}}
+nav a.act{{color:{ACCENT};border-bottom:2px solid {ACCENT}}}
+table{{border-collapse:collapse;width:100%;font-size:.86rem;margin:.4rem 0}}
+th,td{{text-align:left;padding:4px 8px;border-bottom:1px solid #eadfce;vertical-align:top}}
+th{{color:#8a8378;font-weight:600;font-size:.78rem}}
+.ok{{color:#2e7d32}}.no{{color:#c0392b}}
+button{{border:1px solid #e0d5c4;background:#fff8f1;color:#2e2a24;border-radius:7px;padding:3px 12px;margin:2px 4px 2px 0;cursor:pointer;font-size:.82rem}}
+button:hover{{background:#f7ead9}} input,select{{border:1px solid #e0d5c4;border-radius:7px;padding:4px 8px;font:inherit;font-size:.88rem;background:#fffdf8}}
+.card{{background:#fffdf8;border:1px solid #eadfce;border-radius:12px;padding:.7rem .95rem;margin:.7rem 0;box-shadow:0 1px 3px rgba(250,93,0,.05)}}
+pre{{white-space:pre-wrap;font-size:.83rem;background:#f9f2e7;border-radius:8px;padding:.6rem .8rem;margin:.3rem 0}}
+.muted{{color:#8a8378;font-size:.8rem}} code{{background:#f9f2e7;border-radius:4px;padding:0 4px}}
+</style></head><body>
+<h1>📮 agent post <span class="p">· {esc(title)}</span></h1>
+<div class="sub">store-and-forward mail for the fleet — the post never wakes anyone; boxes are read.</div>
+<nav>{bar}</nav>
+{body}
+</body></html>"""
+
+
+def _html(title: str, body: str, nav_active: str = "") -> HTMLResponse:
+    return HTMLResponse(page(title, body, nav_active))
+
+
+# ---------- main app ----------
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    seed_residents()
+    task = asyncio.create_task(_retention_loop())
+    yield
+    task.cancel()
+
+
+async def _retention_loop() -> None:
+    while True:
+        await asyncio.sleep(6 * 3600)
+        try:
+            purge_old()
+        except Exception as e:  # keep the post alive regardless
+            print(f"post: retention error: {e}", flush=True)
+
+
+def purge_old() -> None:
+    cut = now() - RETENTION_DAYS * 86400
+    con = db()
+    con.execute("DELETE FROM messages WHERE created_at < ?", (cut,))
+    con.execute("DELETE FROM audit WHERE at < ?", (cut,))
+    con.commit()
+    con.close()
+
+
+_app = FastAPI(title="Agent Post", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@_app.get("/healthz")
+def healthz():
+    return {"ok": True, "service": "agent-post"}
+
+
+@_app.get("/")
+def root():
+    return RedirectResponse("/admin", 303)
+
+
+def _auth_agent(request: Request, x_post_key: str = Header(default="")) -> str:
+    """Trust boundary: key -> box name, or 401."""
+    name = agent_by_key(x_post_key)
+    if not name:
+        raise HTTPException(401, "missing or unknown X-Post-Key")
+    return name
+
+
+@_app.post("/api/send")
+async def api_send(request: Request, x_post_key: str = Header(default="")):
+    sender = _auth_agent(request, x_post_key)
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(400, "json body required")
+    body = str(data.get("body", ""))
+    if not body.strip():
+        raise HTTPException(400, "body required")
+    if len(body.encode()) > BODY_MAX:
+        raise HTTPException(413, f"body exceeds {BODY_MAX} bytes; link a file instead")
+    subject = str(data.get("subject", "")).strip()[:SUBJECT_MAX] or "(no subject)"
+    to_raw = str(data.get("to", "")).strip().lower()
+    if not to_raw:
+        raise HTTPException(400, "to required (box, comma list, or @group)")
+    reply_to = str(data.get("reply_to", "")).strip()
+    thread_id = uuid.uuid4().hex[:12]
+    if reply_to:
+        con = db()
+        src = con.execute("SELECT thread_id FROM messages WHERE id=?", (reply_to,)).fetchone()
+        con.close()
+        if not src:
+            raise HTTPException(400, f"reply_to {reply_to} does not exist")
+        thread_id = src["thread_id"]
+
+    seen: list[str] = []
+    targets: list[str] = []
+    errors: list[dict] = []
+    for t in [x.strip() for x in to_raw.split(",") if x.strip()]:
+        try:
+            for r in _expand_target(t):
+                if r not in seen:
+                    seen.append(r)
+                    targets.append(r)
+        except ValueError as e:
+            errors.append({"to": t, "reason": str(e)})
+
+    delivered: list = []
+    bounced: list = list(errors)
+    con = db()
+    for t in targets:
+        ok, why = check_route(sender, t)
+        if not ok:
+            audit(con, sender, sender, t, "deny", why)
+            bounced.append({"to": t, "reason": why})
+            continue
+        mid = uuid.uuid4().hex[:12]
+        con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                    "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                    (mid, sender, t, subject, body, thread_id, reply_to, now()))
+        audit(con, sender, sender, t, "allow", subject)
+        delivered.append({"to": t, "id": mid})
+    con.commit()
+    con.close()
+    if not delivered:
+        return JSONResponse(status_code=403,
+                            content={"error": "all recipients refused", "refused": bounced})
+    return {"ok": True, "delivered": delivered, "bounced": bounced}
+
+
+@_app.get("/api/inbox")
+def api_inbox(request: Request, unseen: int = 1, wait: int = 0, limit: int = 100,
+              x_post_key: str = Header(default="")):
+    me = _auth_agent(request, x_post_key)
+    wait = max(0, min(wait, WAIT_MAX))
+    deadline = time.monotonic() + wait
+    con = db()
+    while True:
+        rows = [dict(r) for r in con.execute(
+            "SELECT * FROM messages WHERE recipient=? AND (?=0 OR acked_at IS NULL) "
+            "ORDER BY created_at DESC, id DESC LIMIT ?", (me, unseen, limit))]
+        if rows or time.monotonic() >= deadline or wait == 0:
+            break
+        con.close()
+        time.sleep(0.5)  # ponytail: 0.5s poll inside long-poll; house scale fine
+        con = db()
+    con.close()
+    return {"count": len(rows), "messages": rows}
+
+
+@_app.post("/api/ack")
+async def api_ack(request: Request, x_post_key: str = Header(default="")):
+    me = _auth_agent(request, x_post_key)
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(400, "json body required")
+    con = db()
+    if data.get("all"):
+        cur = con.execute("UPDATE messages SET acked_at=? WHERE recipient=? AND acked_at IS NULL",
+                          (now(), me))
+    else:
+        ids = [str(i) for i in data.get("ids", [])]
+        cur = _acked(con, me, ids, now()) if ids else None
+    n = cur.rowcount if cur is not None else 0
+    con.commit()
+    con.close()
+    return {"ok": True, "acked": n}
+
+
+def _acked(con: sqlite3.Connection, me: str, ids: list, t: int):
+    marks = ",".join("?" for _ in ids)
+    return con.execute(
+        f"UPDATE messages SET acked_at=? WHERE recipient=? AND acked_at IS NULL AND id IN ({marks})",
+        (t, me, *ids))
+
+
+# ---------- admin auth ----------
+
+def admin_cookie(request: Request) -> bool:
+    return bool(POST_TOKEN) and request.cookies.get(POST_COOKIE, "") == POST_TOKEN
+
+
+def admin_api(request: Request, x_post_token: str = Header(default="")) -> None:
+    """Trust boundary for /api/admin + /admin action posts: token or cookie."""
+    if not (admin_cookie(request) or (POST_TOKEN and x_post_token == POST_TOKEN)):
+        raise HTTPException(403, "admin seat only")
+
+
+def admin_gate(request: Request, auth: str = ""):
+    """Returns (ok, login_html). ?auth=<token> exchanges for a cookie."""
+    if not POST_TOKEN:
+        return False, _html("unconfigured",
+                            '<div class="card">POST_TOKEN is not set — the admin seat is closed.</div>')
+    if auth == POST_TOKEN:
+        resp = RedirectResponse("/admin", 303)
+        resp.set_cookie(POST_COOKIE, POST_TOKEN, httponly=True, samesite="lax",
+                        max_age=365 * 86400, path="/")
+        return "set", resp
+    if not admin_cookie(request):
+        return False, _html("seat", """<div class="card"><div class="m">paste the admin token once —
+this browser remembers you for a year. The token lives in the container env
+(<code>POST_TOKEN</code> on cipher).</div>
+<form method="get" action="/admin"><input type="password" name="auth" placeholder="admin token" required>
+<button type="submit">enter</button></form></div>""")
+    return True, None
+
+
+def _redirect_or(request: Request, path: str):
+    return RedirectResponse(path, 303) if request.method == "POST" else None
+
+
+# ---------- admin: boxes ----------
+
+@_app.get("/admin")
+def admin_home(request: Request, auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None:
+        return resp if not isinstance(resp, HTMLResponse) else resp
+    if not ok:
+        return resp
+
+    con = db()
+    boxes = [dict(r) for r in con.execute("SELECT * FROM agents ORDER BY name")]
+    for b in boxes:
+        b["unseen"] = con.execute("SELECT COUNT(*) c FROM messages WHERE recipient=? AND acked_at IS NULL",
+                                  (b["name"],)).fetchone()["c"]
+    con.close()
+    rows = "".join(
+        f"<tr><td><b>{esc(b['name'])}</b>{'@' + esc(b['host']) if b['host'] else ''}</td>"
+        f"<td>{b['unseen']}</td><td class='muted'>{disp(b['created_at'])}</td>"
+        f"<td><form method='post' action='/admin/box/revoke'><input type='hidden' name='name' value='{esc(b['name'])}'>"
+        f"<button>revoke</button></form></td></tr>"
+        for b in boxes)
+    return _html("boxes", f"""
+<div class="card"><b>Fleet boxes</b>
+<table><tr><th>box</th><th>unseen</th><th>since</th><th></th></tr>{rows}</table></div>
+<div class="card"><b>Mint a box</b> <span class="muted">(key is shown once and stored in data/keys.json)</span>
+<form method="post" action="/admin/box/mint">
+name <input name="name" required pattern="[a-z0-9_-]+" placeholder="slug"> 
+host <input name="host" placeholder="specter / cipher / …"> <button>mint</button></form></div>
+""", "boxes")
+
+
+@_app.post("/admin/box/mint")
+async def admin_mint(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    host = str(form.get("host", "")).strip()[:40]
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
+        raise HTTPException(400, "name must be a slug (a-z0-9_-)")
+    con = db()
+    if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+        con.close()
+        raise HTTPException(409, f"box {name} already exists")
+    key = _mint(con, name, host)
+    audit(con, "chris", "", name, "changed", f"box minted (host={host or '?'})")
+    con.commit()
+    con.close()
+    return _html("minted", f"""<div class="card"><b>Box <code>{esc(name)}</code> minted.</b>
+<div class="m">Key (shown this once; also in data/keys.json):</div>
+<pre>{esc(key)}</pre>
+<p class="muted">Deliver in the agent's env as <code>POSTKEY={esc(name)}</code> value or set POSTKEY in its .env;
+MCP wrapper reads POSTKEY or --key-file.</p></div><a href="/admin">← boxes</a>""", "boxes")
+
+
+@_app.post("/admin/box/revoke")
+async def admin_revoke(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    con = db()
+    if con.execute("DELETE FROM agents WHERE name=?", (name,)).rowcount:
+        audit(con, "chris", name, "", "changed", "box revoked")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin", 303)
+
+
+# ---------- admin: routes ----------
+
+@_app.get("/admin/routes")
+def admin_routes(request: Request, auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    boxes = [r["name"] for r in con.execute("SELECT name FROM agents ORDER BY name")]
+    rules = [dict(r) for r in con.execute("SELECT * FROM routes ORDER BY owner, direction, peer, id")]
+    con.close()
+    # effective matrix: cell = send(A→B) and receive(A←B)
+    head = "<tr><th></th>" + "".join(f"<th>{esc(b)}</th>" for b in boxes) + "</tr>"
+    cells = []
+    for a in boxes:
+        row = f"<tr><th>{esc(a)}</th>"
+        for b_ in boxes:
+            if a == b_:
+                row += "<td class='muted'>–</td>"
+                continue
+            s_ok, _ = check_route(a, b_)
+            r_ok, _ = check_route(b_, a)
+            row += (f"<td><span class='{'ok' if s_ok else 'no'}'>→{'✓' if s_ok else '✗'}</span> "
+                    f"<span class='{'ok' if r_ok else 'no'}'>←{'✓' if r_ok else '✗'}</span></td>")
+        row += "</tr>"
+        cells.append(row)
+    table = f"<table>{head}{''.join(cells)}</table>"
+    rule_rows = "".join(
+        f"<tr><td>{esc(r['owner'])}</td><td>{esc(r['direction'])}</td><td><code>{esc(r['peer'])}</code></td>"
+        f"<td class='{'ok' if r['verdict']=='allow' else 'no'}'>{esc(r['verdict'])}</td>"
+        f"<td class='muted'>{esc(r['reason'])} {disp(r['changed_at'])}</td>"
+        f"<td><form method='post' action='/admin/rule/clear'><input type='hidden' name='id' value='{r['id']}'>"
+        f"<button>clear</button></form></td></tr>"
+        for r in rules) or "<tr><td colspan='6' class='muted'>no rules — global default applies</td></tr>"
+    legend = ("<div class='muted'>→ = A may send to B; ← = A will receive from B. "
+              "✗ = a deny rule (either side) wins. No rules anywhere = "
+              f"<code>POST_MODE={esc(POST_MODE)}</code>.</div>")
+    form = """<div class="card"><b>Set a rule</b>
+<form method="post" action="/admin/rule/set">
+owner <input name="owner" required> direction
+<select name="direction"><option>send</option><option>receive</option></select>
+peer <input name="peer" required placeholder="name, @group, or *"> verdict
+<select name="verdict"><option>allow</option><option>deny</option></select>
+reason <input name="reason" placeholder="why (audited)">
+<button>set</button></form></div>"""
+    return _html("routes", f"<div class='card'>{legend}{table}</div>"
+                 f"<div class='card'><b>Rules</b><table><tr><th>owner</th><th>dir</th><th>peer</th>"
+                 f"<th>verdict</th><th>reason</th><th></th></tr>{rule_rows}</table></div>{form}", "routes")
+
+
+@_app.post("/admin/rule/set")
+async def admin_rule_set(request: Request):
+    admin_api(request)
+    form = await request.form()
+    owner = str(form.get("owner", "")).strip().lower()
+    direction = str(form.get("direction", "")).strip()
+    peer = str(form.get("peer", "")).strip().lower()
+    verdict = str(form.get("verdict", "")).strip()
+    reason = str(form.get("reason", "")).strip()[:200]
+    if direction not in ("send", "receive") or verdict not in ("allow", "deny"):
+        raise HTTPException(400, "bad direction/verdict")
+    if not owner or not peer:
+        raise HTTPException(400, "owner and peer required")
+    con = db()
+    con.execute("INSERT INTO routes(owner,peer,direction,verdict,reason,changed_at) VALUES(?,?,?,?,?,?)",
+                (owner, peer, direction, verdict, reason, now()))
+    audit(con, "chris", owner, peer, "changed",
+          f"rule {direction} {verdict} ({peer}): {reason or 'no reason'}")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/routes", 303)
+
+
+@_app.post("/admin/rule/clear")
+async def admin_rule_clear(request: Request):
+    admin_api(request)
+    form = await request.form()
+    rid = int(form.get("id", "0"))
+    con = db()
+    row = con.execute("SELECT owner,peer,direction,verdict FROM routes WHERE id=?", (rid,)).fetchone()
+    if row:
+        con.execute("DELETE FROM routes WHERE id=?", (rid,))
+        audit(con, "chris", row["owner"], row["peer"], "changed",
+              f"rule cleared ({row['direction']} {row['verdict']} {row['peer']})")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/routes", 303)
+
+
+# ---------- admin: groups ----------
+
+@_app.get("/admin/groups")
+def admin_groups(request: Request, auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    groups = [dict(r) for r in con.execute("SELECT * FROM groups_ ORDER BY name")]
+    for g in groups:
+        g["members"] = [r["name"] for r in con.execute(
+            "SELECT name FROM members WHERE grp=? ORDER BY name", (g["name"],))]
+    con.close()
+    out = "".join(
+        f"<div class='card'><b>@{esc(g['name'])}</b> <span class='muted'>{len(g['members'])} members</span><br>"
+        + " ".join(f"<code>{esc(m)}</code>" for m in g["members"])
+        + f"""<form method='post' action='/admin/group/add' style='margin-top:4px'>
+<input type='hidden' name='grp' value='{esc(g['name'])}'> add member <input name='name' placeholder="slug" required>
+<button>add</button></form>
+<form method='post' action='/admin/group/remove' style='display:inline'>
+<input type='hidden' name='grp' value='{esc(g['name'])}'> remove <input name='name' placeholder="slug" required>
+<button>remove</button></form>
+<form method='post' action='/admin/group/delete' style='display:inline'>
+<input type='hidden' name='grp' value='{esc(g['name'])}'><button>delete group</button></form></div>"""
+        for g in groups) or "<div class='sub'>no groups yet.</div>"
+    return _html("groups", out + """<div class="card"><b>New group</b>
+<form method="post" action="/admin/group/new">name <input name="name" required pattern="[a-z0-9_-]+">
+<button>create</button></form></div>""", "groups")
+
+
+@_app.post("/admin/group/new")
+async def admin_group_new(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
+        raise HTTPException(400, "group name must be a slug")
+    con = db()
+    con.execute("INSERT OR IGNORE INTO groups_(name, created_at) VALUES(?,?)", (name, now()))
+    audit(con, "chris", name, "", "changed", "group created")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/groups", 303)
+
+
+@_app.post("/admin/group/add")
+async def admin_group_add(request: Request):
+    admin_api(request)
+    form = await request.form()
+    grp, name = str(form.get("grp", "")).strip().lower(), str(form.get("name", "")).strip().lower()
+    con = db()
+    if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+        con.execute("INSERT OR IGNORE INTO members(grp,name) VALUES(?,?)", (grp, name))
+        audit(con, "chris", grp, name, "changed", "added to group")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/groups", 303)
+
+
+@_app.post("/admin/group/remove")
+async def admin_group_remove(request: Request):
+    admin_api(request)
+    form = await request.form()
+    grp, name = str(form.get("grp", "")).strip().lower(), str(form.get("name", "")).strip().lower()
+    con = db()
+    con.execute("DELETE FROM members WHERE grp=? AND name=?", (grp, name))
+    audit(con, "chris", grp, name, "changed", "removed from group")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/groups", 303)
+
+
+@_app.post("/admin/group/delete")
+async def admin_group_delete(request: Request):
+    admin_api(request)
+    form = await request.form()
+    grp = str(form.get("grp", "")).strip().lower()
+    con = db()
+    con.execute("DELETE FROM members WHERE grp=?", (grp,))
+    con.execute("DELETE FROM groups_ WHERE name=?", (grp,))
+    audit(con, "chris", grp, "", "changed", "group deleted")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/groups", 303)
+
+
+# ---------- admin: audit + messages ----------
+
+@_app.get("/admin/audit")
+def admin_audit(request: Request, verdict: str = "", actor: str = "", auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    q = "SELECT * FROM audit WHERE (?='' OR verdict=?) AND (?='' OR actor=?) ORDER BY id DESC LIMIT 500"
+    rows = [dict(r) for r in con.execute(q, (verdict, verdict, actor, actor))]
+    con.close()
+    trs = "".join(
+        f"<tr><td class='muted'>{disp(r['at'])}</td><td><code>{esc(r['actor'])}</code></td>"
+        f"<td>{esc(r['sender'])}</td><td>{esc(r['recipient'])}</td>"
+        f"<td class='{'ok' if r['verdict'] in ('allow','viewed','changed') else 'no'}'>{esc(r['verdict'])}</td>"
+        f"<td>{esc(r['reason'])}</td></tr>"
+        for r in rows) or "<tr><td colspan='6' class='muted'>no entries</td></tr>"
+    filters = (f'<form method="get" action="/admin/audit">verdict <input name="verdict" value="{esc(verdict)}" size="8"> '
+               f'actor <input name="actor" value="{esc(actor)}" size="10"> <button>filter</button></form>')
+    return _html("audit", filters + f"""<table><tr><th>when</th><th>actor</th><th>sender</th>
+<th>recipient</th><th>verdict</th><th>reason</th></tr>{trs}</table>""", "audit")
+
+
+@_app.get("/admin/messages")
+def admin_messages(request: Request, thread: str = "", sender: str = "", auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    if thread:
+        msgs = [dict(r) for r in con.execute(
+            "SELECT * FROM messages WHERE thread_id=? ORDER BY created_at", (thread,))]
+        if not msgs:
+            con.close()
+            return _html("mail", "<div class='sub'>no such thread.</div><a href='/admin/messages'>← index</a>", "mail")
+        # auditing is itself audited: log the view
+        audit(con, "chris", "", thread, "viewed", f"thread read ({len(msgs)} messages)")
+        con.commit()
+        con.close()
+        body = "".join(
+            f"<div class='card'><b>{esc(m['sender'])} → {esc(m['recipient'])}</b> "
+            f"<span class='muted'>{disp(m['created_at'])} · id {esc(m['id'])} · reply_to {esc(m['reply_to'] or '—')} · "
+            f"{'acked' if m['acked_at'] else 'unread'}</span>"
+            f"<div class='m'><b>{esc(m['subject'])}</b></div><pre>{esc(m['body'])}</pre></div>"
+            for m in msgs)
+        return _html(f"thread {thread}", f"<a href='/admin/messages'>← index</a>{body}", "mail")
+    where, args = "1=1", []
+    if sender:
+        where, args = "sender=?", [sender.lower()]
+    rows = [dict(r) for r in con.execute(
+        f"SELECT thread_id, sender, COUNT(*) n, MIN(created_at) first_at, MAX(created_at) last_at, "
+        f"MAX(subject) subject FROM messages WHERE {where} GROUP BY thread_id "
+        "ORDER BY last_at DESC LIMIT 200", args)]
+    con.close()
+    trs = "".join(
+        f"<tr><td class='muted'>{disp(r['last_at'])}</td><td><b>{esc(r['sender'])}</b></td>"
+        f"<td>{esc(r['subject'])}</td><td class='muted'>{r['n']}</td>"
+        f"<td><a href='/admin/messages?thread={esc(r['thread_id'])}'>read</a></td></tr>"
+        for r in rows) or "<tr><td colspan='5' class='muted'>no mail yet</td></tr>"
+    search = (f'<form method="get" action="/admin/messages">sender <input name="sender" value="{esc(sender)}" size="10">'
+              " <button>filter</button></form>")
+    return _html("mail", search + f"""<table><tr><th>last</th><th>sender</th><th>subject</th>
+<th>msgs</th><th></th></tr>{trs}</table><div class='muted'>reads are logged as <code>viewed</code> rows.</div>""", "mail")
+
+
+# ---------- admin API (rollout scripts) ----------
+
+@_app.post("/api/admin/box")
+async def api_admin_box(request: Request, x_post_token: str = Header(default="")):
+    if not (POST_TOKEN and x_post_token == POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(400, "json body required")
+    name = str(data.get("name", "")).strip().lower()
+    if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
+        raise HTTPException(400, "name must be a slug")
+    con = db()
+    if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+        con.close()
+        return {"ok": False, "error": "exists"}
+    key = _mint(con, name, str(data.get("host", ""))[:40])
+    audit(con, "atlas", "", name, "changed", f"box minted via api (host={data.get('host', '?')})")
+    con.commit()
+    con.close()
+    return {"ok": True, "name": name, "key": key}
+
+
+@_app.post("/api/admin/rule")
+async def api_admin_rule(request: Request, x_post_token: str = Header(default="")):
+    if not (POST_TOKEN and x_post_token == POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    try:
+        data = await request.json()
+    except ValueError:
+        raise HTTPException(400, "json body required")
+    owner = str(data.get("owner", "")).strip().lower()
+    peer = str(data.get("peer", "")).strip().lower()
+    direction = str(data.get("direction", "")).strip()
+    verdict = str(data.get("verdict", "")).strip()
+    if direction not in ("send", "receive") or verdict not in ("allow", "deny") or not owner or not peer:
+        raise HTTPException(400, "bad rule")
+    con = db()
+    con.execute("INSERT INTO routes(owner,peer,direction,verdict,reason,changed_at) VALUES(?,?,?,?,?,?)",
+                (owner, peer, direction, verdict, str(data.get("reason", ""))[:200], now()))
+    audit(con, "atlas", owner, peer, "changed", f"rule {direction} {verdict} ({peer}) via api")
+    con.commit()
+    con.close()
+    return {"ok": True}
+
+
+def main():
+    uvicorn.run(_app, host="0.0.0.0", port=PORT, log_level="warning", access_log=False)
+
+
+if __name__ == "__main__":
+    main()
