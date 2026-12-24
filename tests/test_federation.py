@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 APP = pathlib.Path(__file__).resolve().parent.parent / "app"
@@ -46,12 +47,15 @@ def start(port, domain, residents):
     raise RuntimeError(f"post {domain} did not start")
 
 
-def req(port, method, path, headers=None, body=None, raw=None):
+def req(port, method, path, headers=None, body=None, raw=None, form=None):
     h = dict(headers or {})
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         h["Content-Type"] = "application/json"
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        h["Content-Type"] = "application/x-www-form-urlencoded"
     if raw is not None:
         data = raw
         h["Content-Type"] = "application/json"
@@ -180,6 +184,32 @@ try:
     # request endpoint is rate-limited and validates input
     st, b = req(PA, "POST", "/api/peer/request", {"domain": "nodot", "base_url": "http://x"})
     check("bad domain 400", st == 400, f"{st} {b[:100]}")
+
+    # --- admin UI form: B asks A via /admin/peer/request (no curl needed)
+    # (A already approved B earlier; remove that link on A so the form files fresh)
+    req(PA, "POST", "/api/admin/peer", ADMIN_A, {"domain": "b.test", "verdict": "remove"})
+    COOKIE_B = {"Cookie": "post_admin=tok"}
+    COOKIE_A = {"Cookie": "post_admin=tok"}
+    st, b = req(PB, "POST", "/admin/peer/request", COOKIE_B, form={
+        "domain": "a.test", "base_url": f"http://127.0.0.1:{PA}",
+        "contact": "admin@b.test", "note": "from the form"})
+    check("form files request at peer", st in (200, 303), f"{st} {b[:120]}")
+    st, b = req(PA, "GET", "/api/admin/peer-requests", ADMIN_A)
+    pend = [r for r in json.loads(b)["requests"] if r["domain"] == "b.test"]
+    check("form request appears on A", st == 200 and bool(pend), f"{st} {b[:200]}")
+    # Peers page shows the pending request with approve/deny buttons
+    st, b = req(PA, "GET", "/admin/peers", COOKIE_A)
+    check("peers page lists request", st == 200 and "Federation requests" in b
+          and "approve" in b, f"{st} {b[:200]}")
+    # approving via the admin form links both sides
+    st, b = req(PA, "POST", "/admin/peer/decide", COOKIE_A,
+                form={"id": str(pend[0]["id"]), "verdict": "approve"})
+    check("form approve ok", st in (200, 303), f"{st} {b[:120]}")
+    # clear the earlier @peer:a.test deny rule so bob accepts alice again
+    req(PB, "POST", "/api/admin/rule", ADMIN_B,
+        {"owner": "bob", "direction": "receive", "peer": "@peer:a.test", "verdict": "allow"})
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "after form approve"})
+    check("mail flows after form approve", st == 200, f"{st} {b[:160]}")
 finally:
     pa.kill()
     pb.kill()

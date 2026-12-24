@@ -1339,7 +1339,16 @@ domain <input name="domain" required placeholder="post.friend.com">
 base url <input name="base_url" required placeholder="https://post.friend.com">
 shared secret <input name="secret" required placeholder="both sides paste the same value">
 reason <input name="reason" placeholder="why (audited)">
-<button>link</button></form></div>"""
+<button>link</button></form></div>
+<div class="card"><b>Ask another post to federate</b>
+<div class="muted">Files a request on their post; their admin approves or denies. No secret to
+type — approving sends us one, signed.</div>
+<form method="post" action="/admin/peer/request">
+their domain <input name="domain" required placeholder="post.friend.com">
+their base url <input name="base_url" required placeholder="https://post.friend.com">
+contact <input name="contact" placeholder="admin@our.example">
+note <input name="note" placeholder="why (audited)">
+<button class="pri">send request</button></form></div>"""
     note = (f"<div class='card'><b>This post's domain</b>: <code>{esc(POST_DOMAIN or '(POST_DOMAIN not set)')}</code>"
             "<div class='muted'>Outbound mail to <code>box@domain</code> uses a link below. Inbound "
             "mail from a linked domain needs a receive rule <code>@peer:domain</code> on the box "
@@ -1980,6 +1989,36 @@ async def api_admin_peer_decide(request: Request, x_post_token: str = Header(def
     finally:
         con.close()
     return out
+
+
+@_app.post("/admin/peer/request")
+async def admin_peer_request(request: Request):
+    """Admin form: ask another post to federate with us. POSTs their /api/peer/request."""
+    admin_api(request)
+    form = await request.form()
+    domain = str(form.get("domain", "")).strip().lower()
+    base_url = str(form.get("base_url", "")).strip().rstrip("/")
+    if not _hostname(domain) or not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "need a hostname and an http(s) base url")
+    body = json.dumps({
+        "domain": POST_DOMAIN or "",
+        "base_url": str(request.base_url).rstrip("/"),
+        "contact": str(form.get("contact", ""))[:120],
+        "note": str(form.get("note", ""))[:300],
+    }).encode()
+    try:
+        r = urllib.request.Request(base_url + "/api/peer/request", data=body, method="POST",
+                                   headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=15) as x:
+            out = json.loads(x.read().decode())
+    except Exception as e:
+        raise HTTPException(502, f"could not file request at {domain}: {e}")
+    con = db()
+    audit(con, ADMIN_ACTOR, domain, "", "changed",
+          f"federation request filed at {domain} ({out.get('status', '?')})")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/peers", 303)
 
 
 @_app.post("/admin/peer/decide")

@@ -133,6 +133,10 @@ end up linked with no secret typed by hand. Denying files it closed. The
 request endpoint is unauthenticated (rate-limited 10/min/IP) and validates
 domain + base_url; the whitelist stays closed until an admin approves.
 
+Both sides have a UI: **Peers → Ask another post to federate** files the
+request (the server POSTs it to the target's `/api/peer/request`), and the
+target's **Peers** page lists pending requests with **approve / deny**.
+
 ## Shared-mailbox claims (so two agents don't both reply)
 
 On a shared mailbox both members can see the same mail. Before acting, claim it:
