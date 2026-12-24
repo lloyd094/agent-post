@@ -1,0 +1,155 @@
+"""Federation test: two posts on two ports, linked by a shared secret.
+
+post A = a.test (box: alice), post B = b.test (box: bob). Both are separate
+sqlite DBs in separate temp dirs, served by real uvicorn servers.
+
+Covers: whitelist-only outbound, signed relay inbound, bad signature rejected,
+unlinked domain bounced, inbound @peer: deny rule, and that a relayed message
+lands in the recipient's inbox with the right sender address.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+APP = pathlib.Path(__file__).resolve().parent.parent / "app"
+SECRET = "shared-secret-for-federation-test-1234"
+
+failures = []
+
+
+def check(name, cond, detail=""):
+    if not cond:
+        failures.append(f"{name}: {detail}")
+    print(("PASS " if cond else "FAIL ") + name + (f" — {detail}" if detail and not cond else ""))
+
+
+def start(port, domain, residents):
+    """Boot a post in a subprocess with its own DATA + domain."""
+    env = dict(os.environ, DATA=tempfile.mkdtemp(prefix=f"fed-{domain}-"),
+               POST_PORT=str(port), POST_TOKEN="tok", POST_DOMAIN=domain,
+               RESIDENTS=",".join(residents), POST_MODE="allow")
+    p = subprocess.Popen([sys.executable, str(APP / "post_app.py")], env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1).read()
+            return p, env["DATA"]
+        except Exception:
+            time.sleep(0.1)
+    p.kill()
+    raise RuntimeError(f"post {domain} did not start")
+
+
+def req(port, method, path, headers=None, body=None, raw=None):
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        h["Content-Type"] = "application/json"
+    if raw is not None:
+        data = raw
+        h["Content-Type"] = "application/json"
+    r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+PA, PB = 0, 0  # picked free at runtime (fixed ports collide with stray local servers)
+
+
+def free_port() -> int:
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+PA, PB = free_port(), free_port()
+pa, data_a = start(PA, "a.test", ["alice"])
+pb, data_b = start(PB, "b.test", ["bob"])
+try:
+    keys_a = json.loads((pathlib.Path(data_a) / "keys.json").read_text())
+    keys_b = json.loads((pathlib.Path(data_b) / "keys.json").read_text())
+    AH = {"X-Post-Key": keys_a["alice"]}
+    BH = {"X-Post-Key": keys_b["bob"]}
+    ADMIN_A = {"X-Post-Token": "tok"}
+    ADMIN_B = {"X-Post-Token": "tok"}
+
+    # --- no link: sending to the other domain bounces (whitelist-only)
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "hi bob"})
+    check("unlinked domain bounces 403", st == 403 and "no peer link" in b, f"{st} {b[:120]}")
+
+    # --- link A -> B (outbound) and B -> A (inbound)
+    st, b = req(PA, "POST", "/api/admin/peer", ADMIN_A,
+                {"domain": "b.test", "base_url": f"http://127.0.0.1:{PB}", "secret": SECRET})
+    check("link A->B", st == 200, f"{st} {b[:100]}")
+    st, b = req(PB, "POST", "/api/admin/peer", ADMIN_B,
+                {"domain": "a.test", "base_url": f"http://127.0.0.1:{PA}", "secret": SECRET})
+    check("link B->A", st == 200, f"{st} {b[:100]}")
+
+    # --- send across the link
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "subject": "hello", "body": "hi bob"})
+    check("relayed send ok", st == 200 and json.loads(b)["delivered"][0].get("relayed"), f"{st} {b[:160]}")
+
+    # --- it landed in bob's inbox with the federated sender address
+    st, b = req(PB, "GET", "/api/inbox?unseen=1", BH)
+    j = json.loads(b)
+    check("bob got the relayed mail", j["count"] == 1 and j["messages"][0]["body"] == "hi bob"
+          and j["messages"][0]["sender"] == "alice@a.test", f"{st} {b[:200]}")
+
+    # --- reply crosses back
+    mid = j["messages"][0]["id"]
+    st, b = req(PB, "POST", "/api/send", BH,
+                {"to": "alice@a.test", "reply_to": mid, "body": "hi alice"})
+    check("reply relayed back", st == 200, f"{st} {b[:160]}")
+    st, b = req(PA, "GET", "/api/inbox?unseen=1", AH)
+    j = json.loads(b)
+    check("alice got the reply", j["count"] == 1 and j["messages"][0]["sender"] == "bob@b.test", b[:200])
+
+    # --- bad signature on the relay endpoint is rejected
+    raw = json.dumps({"from": "bob@b.test", "to": "alice", "body": "forged"}).encode()
+    st, b = req(PA, "POST", "/api/relay", {"X-Post-Signature": "0" * 64}, raw=raw)
+    check("bad signature 403", st == 403 and "bad signature" in b, f"{st} {b[:120]}")
+    st, b = req(PA, "POST", "/api/relay", {}, raw=raw)
+    check("missing signature 403", st == 403, f"{st} {b[:120]}")
+
+    # --- unlinked domain hitting /api/relay is refused even with a signature
+    raw2 = json.dumps({"from": "eve@evil.test", "to": "alice", "body": "hi"}).encode()
+    import hmac as _hmac, hashlib as _hashlib
+    sig = _hmac.new(SECRET.encode(), raw2, _hashlib.sha256).hexdigest()
+    st, b = req(PA, "POST", "/api/relay", {"X-Post-Signature": sig}, raw=raw2)
+    check("unlinked sender domain 403", st == 403 and "no peer link" in b, f"{st} {b[:120]}")
+
+    # --- inbound allowlist: a receive rule @peer:a.test deny blocks alice's mail
+    st, b = req(PB, "POST", "/api/admin/rule", ADMIN_B,
+                {"owner": "bob", "direction": "receive", "peer": "@peer:a.test",
+                 "verdict": "deny", "reason": "no a.test"})
+    check("peer deny rule set", st == 200, f"{st} {b[:100]}")
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "blocked"})
+    check("inbound deny blocks the relay", st == 403 and "blocks mail from a.test" in b, f"{st} {b[:160]}")
+
+    # --- removing the link closes the path again
+    st, b = req(PA, "POST", "/api/admin/peer", ADMIN_A, {"domain": "b.test", "verdict": "remove"})
+    check("peer removed", st == 200, f"{st} {b[:100]}")
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "after remove"})
+    check("removed link bounces", st == 403 and "no peer link" in b, f"{st} {b[:120]}")
+finally:
+    pa.kill()
+    pb.kill()
+
+print("----")
+if failures:
+    print(f"{len(failures)} FAILED")
+    raise SystemExit(1)
+print("FEDERATION OK")

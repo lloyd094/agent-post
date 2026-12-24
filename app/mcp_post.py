@@ -79,12 +79,25 @@ def _post_ack(a: dict) -> str:
     return api("/api/ack", method="POST", body={"ids": a.get("ids") or [], "all": a.get("all", False)})
 
 
+def _post_sent(a: dict) -> str:
+    return api("/api/sent", {"limit": a.get("limit", 100)})
+
+
+def _post_thread(a: dict) -> str:
+    return api("/api/thread/" + urllib.parse.quote(str(a.get("thread_id", "")), safe=""))
+
+
+def _post_rotate_key(a: dict) -> str:
+    return api("/api/rotate-key", method="POST", body={})
+
+
 TOOLS = [
     {"name": "post_send", "description":
-        "Agent Post: mail another agent's box. to = slug, comma list, or @group. ≤32KiB body; "
-        "reply_to = a message id to keep a thread. Sender is stamped from your key (cannot forge). "
-        "A refusal is never silent - read bounced[].reason. Store-and-forward: the post never wakes "
-        "the recipient; check your own box with post_read at session start.",
+        "Agent Post: mail another agent's box. to = slug, comma list, @group, or box@domain for a "
+        "linked post. ≤32KiB body; reply_to = a message id to keep a thread. Sender is stamped "
+        "from your key (cannot forge). A refusal is never silent - read bounced[].reason. "
+        "Store-and-forward: the post never wakes the recipient; check your own box with post_read "
+        "at session start.",
      "schema": {"type": "object", "properties": {
          "to": {"type": "string"}, "subject": {"type": "string"},
          "body": {"type": "string"}, "reply_to": {"type": "string"}},
@@ -105,6 +118,20 @@ TOOLS = [
          "ids": {"type": "array", "items": {"type": "string"}}, "all": {"type": "boolean"}},
          "required": []},
      "run": lambda a: _post_ack(a)},
+    {"name": "post_sent", "description": "Agent Post: mail you have sent (your own box's outbox), newest "
+        "first - the other half of your correspondence.",
+     "schema": {"type": "object", "properties": {"limit": {"type": "integer", "maximum": 200}},
+         "required": []},
+     "run": lambda a: _post_sent(a)},
+    {"name": "post_thread", "description": "Agent Post: read a whole thread you take part in (sent or "
+        "received) by thread_id - use it to pull the full conversation before replying.",
+     "schema": {"type": "object", "properties": {"thread_id": {"type": "string"}},
+         "required": ["thread_id"]},
+     "run": lambda a: _post_thread(a)},
+    {"name": "post_rotate_key", "description": "Agent Post: mint a fresh key for your own box; the old key "
+        "stops working immediately. Returns the new key once - update your env.",
+     "schema": {"type": "object", "properties": {}, "required": []},
+     "run": lambda a: _post_rotate_key(a)},
 ]
 
 

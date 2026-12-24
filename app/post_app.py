@@ -5,26 +5,34 @@ the post NEVER injects into an agent's turn — boxes are read on request (REST
 or MCP), noticing is the harness's job (long-poll / cron).
 
 Surfaces:
-  POST /api/send        agent lane (X-Post-Key): to a box, comma list, or @group;
-                        fan-out materializes one row per recipient; route rules
-                        checked both sides; denials bounce with a reason + audit
+  POST /api/send        agent lane (X-Post-Key): to a box, comma list, @group, or
+                        box@domain (federated); fan-out materializes one row per
+                        recipient; route rules checked both sides; denials bounce
+                        with a reason + audit
   GET  /api/inbox       read mail (?unseen=1, ?wait=N long-poll 0-300s)
   POST /api/ack         mark acked ({ids:[..]} or {all:true})
+  GET  /api/sent        mail you sent
+  GET  /api/thread/{id} a thread you take part in
+  POST /api/rotate-key  mint a fresh key for your own box
+  POST /api/relay       inbound federation (HMAC-signed, whitelist peers only)
+  POST /api/intake/{box} unauthenticated mail to a box flagged public
   GET  /healthz
-  GET  /admin*          Chris's seat (POST_TOKEN): boxes (mint/revoke), routes
-                        (effective matrix + rules), groups, audit, message threads
+  GET  /admin*          admin seat (POST_TOKEN): boxes (mint/revoke/public),
+                        routes (matrix + rules), groups, peers, audit, threads
   POST /api/admin/*     same via X-Post-Token header for rollout scripts
 
 Sender identity is stamped by the server from the key — clients cannot forge it.
-Audit rows: allow|deny|viewed|changed. Mail + audit retained 90 days.
+Audit rows: allow|deny|viewed|changed|intake|relayed-in|relayed-out. Mail + audit
+retained 90 days.
 Env: DATA=/data, POST_PORT=8760, POST_TOKEN (admin), RESIDENTS (boot-mint),
-POST_MODE=allow (global default within the fleet), RETENTION_DAYS=90.
+POST_MODE=allow, POST_DOMAIN (federation domain), RETENTION_DAYS=90.
 """
 
 from __future__ import annotations  # local python 3.9 host; container image is 3.12
 
 import asyncio
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -32,6 +40,8 @@ import re
 import secrets
 import sqlite3
 import time
+import urllib.error
+import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -47,6 +57,7 @@ PORT = int(os.environ.get("POST_PORT", "8760"))
 POST_TOKEN = os.environ.get("POST_TOKEN", "")
 POST_COOKIE = os.environ.get("POST_COOKIE", "post_admin")
 ADMIN_ACTOR = os.environ.get("POST_ADMIN_ACTOR", "admin")
+POST_DOMAIN = os.environ.get("POST_DOMAIN", "").strip().lower()
 POST_MODE = os.environ.get("POST_MODE", "allow")
 RESIDENTS = [s.strip() for s in os.environ.get("RESIDENTS", "").split(",") if s.strip()]
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "90"))
@@ -78,7 +89,7 @@ def db() -> sqlite3.Connection:
 DDL = """
 CREATE TABLE IF NOT EXISTS agents(
   name TEXT PRIMARY KEY, key_hash TEXT UNIQUE NOT NULL,
-  host TEXT DEFAULT '', created_at INTEGER);
+  host TEXT DEFAULT '', created_at INTEGER, public INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS routes(
   id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, peer TEXT NOT NULL,
   direction TEXT NOT NULL CHECK(direction IN ('send','receive')),
@@ -96,6 +107,10 @@ CREATE INDEX IF NOT EXISTS idx_thread ON messages(thread_id);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT,
   sender TEXT, recipient TEXT, verdict TEXT, reason TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS peers(
+  domain TEXT PRIMARY KEY, base_url TEXT NOT NULL, secret TEXT NOT NULL,
+  verdict TEXT NOT NULL CHECK(verdict IN ('allow','deny')) DEFAULT 'allow',
+  reason TEXT DEFAULT '', changed_at INTEGER);
 """
 
 
@@ -109,6 +124,10 @@ def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = db()
     con.executescript(DDL)
+    # migrations for DBs created before a column existed
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(agents)")}
+    if "public" not in cols:
+        con.execute("ALTER TABLE agents ADD COLUMN public INTEGER DEFAULT 0")
     con.commit()
     con.close()
 
@@ -129,11 +148,11 @@ def _write_keys(new: dict) -> None:
         pass
 
 
-def _mint(con: sqlite3.Connection, name: str, host: str = "") -> str:
+def _mint(con: sqlite3.Connection, name: str, host: str = "", public: int = 0) -> str:
     """Create a box; return the raw key (also appended to keys.json)."""
     key = secrets.token_hex(32)
-    con.execute("INSERT INTO agents(name,key_hash,host,created_at) VALUES(?,?,?,?)",
-                (name, hashlib.sha256(key.encode()).hexdigest(), host, now()))
+    con.execute("INSERT INTO agents(name,key_hash,host,created_at,public) VALUES(?,?,?,?,?)",
+                (name, hashlib.sha256(key.encode()).hexdigest(), host, now(), 1 if public else 0))
     _write_keys({name: key})
     return key
 
@@ -231,6 +250,48 @@ def _expand_target(target: str) -> list[str]:
     return [target]
 
 
+# ---------- federation (peer posts, whitelist-only) ----------
+
+def split_address(addr: str) -> tuple[str, str]:
+    """'box@domain' -> (box, domain); bare 'box' -> (box, '')."""
+    addr = addr.strip().lower()
+    if "@" in addr:
+        box, _, domain = addr.partition("@")
+        return box, domain
+    return addr, ""
+
+
+def peer_for(domain: str) -> sqlite3.Row | None:
+    """An allow-verdict peer link for this domain, or None. Whitelist by construction."""
+    if not domain or not POST_DOMAIN or domain == POST_DOMAIN:
+        return None
+    con = db()
+    row = con.execute("SELECT * FROM peers WHERE domain=? AND verdict='allow'",
+                      (domain,)).fetchone()
+    con.close()
+    return row
+
+
+def _sign(secret: str, payload: bytes) -> str:
+    return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+
+def _relay_out(peer: sqlite3.Row, envelope: dict) -> tuple[bool, str]:
+    """POST a signed envelope to the peer's /api/relay. Returns (ok, error-or-id)."""
+    raw = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode()
+    req = urllib.request.Request(
+        peer["base_url"].rstrip("/") + "/api/relay", data=raw, method="POST",
+        headers={"Content-Type": "application/json", "X-Post-Signature": _sign(peer["secret"], raw)})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            out = json.loads(r.read().decode())
+        return True, str(out.get("id", ""))
+    except urllib.error.HTTPError as e:
+        return False, f"peer refused ({e.code}): {e.read().decode()[:200]}"
+    except Exception as e:  # unreachable peer: report, never crash the send
+        return False, f"peer unreachable: {e}"
+
+
 # ---------- chrome ----------
 
 def esc(v) -> str:
@@ -238,35 +299,59 @@ def esc(v) -> str:
 
 
 def page(title: str, body: str, nav_active: str = "") -> str:
-    tabs = [("boxes", "boxes", "/admin"), ("routes", "routes", "/admin/routes"),
-            ("groups", "groups", "/admin/groups"), ("audit", "audit", "/admin/audit"),
-            ("mail", "mail", "/admin/messages")]
-    bar = " ".join(
+    tabs = [("boxes", "Boxes", "/admin"), ("routes", "Routes", "/admin/routes"),
+            ("groups", "Groups", "/admin/groups"), ("peers", "Peers", "/admin/peers"),
+            ("audit", "Audit", "/admin/audit"), ("mail", "Mail", "/admin/messages")]
+    bar = "".join(
         f'<a class="{"act" if key == nav_active else ""}" href="{href}">{label}</a>'
         for key, label, href in tabs)
+    domain = f'<span class="dom">{esc(POST_DOMAIN)}</span>' if POST_DOMAIN else ""
     return f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(title)} — agent post</title><style>
-body{{background:#fff8f1;color:#2e2a24;font:16px/1.5 -apple-system,'Helvetica Neue',Segoe UI,sans-serif;margin:26px auto;max-width:860px;padding:0 18px}}
-h1{{font-size:1.25rem;margin:0}} h1 .p{{color:{ACCENT}}}
-.sub{{color:#8a8378;font-size:.85rem;margin:.15rem 0 1rem}}
-nav a{{margin-right:12px;color:#6d675d;text-decoration:none;font-size:.9rem}}
-nav a.act{{color:{ACCENT};border-bottom:2px solid {ACCENT}}}
-table{{border-collapse:collapse;width:100%;font-size:.86rem;margin:.4rem 0}}
-th,td{{text-align:left;padding:4px 8px;border-bottom:1px solid #eadfce;vertical-align:top}}
-th{{color:#8a8378;font-weight:600;font-size:.78rem}}
+*{{box-sizing:border-box}}
+body{{background:#fff8f1;color:#2e2a24;font:15px/1.55 -apple-system,'Helvetica Neue',Segoe UI,sans-serif;margin:0}}
+.shell{{display:flex;min-height:100vh}}
+aside{{width:190px;flex:0 0 190px;padding:22px 14px;border-right:1px solid #eadfce;background:#fffdf8}}
+.brand{{font-size:1.05rem;font-weight:650;margin:0 6px 2px}} .brand .p{{color:{ACCENT}}}
+.dom{{display:block;font-size:.72rem;color:#8a8378;margin:0 6px 18px;font-weight:400}}
+aside nav{{display:flex;flex-direction:column;gap:2px}}
+aside nav a{{padding:7px 10px;border-radius:8px;color:#6d675d;text-decoration:none;font-size:.9rem}}
+aside nav a:hover{{background:#f9f2e7}}
+aside nav a.act{{background:#fdeee2;color:{ACCENT};font-weight:600}}
+main{{flex:1;min-width:0;padding:24px 30px;max-width:980px}}
+h1{{font-size:1.2rem;margin:0 0 4px}}
+.sub{{color:#8a8378;font-size:.85rem;margin:0 0 18px}}
+h2{{font-size:.95rem;margin:0 0 8px}}
+table{{border-collapse:collapse;width:100%;font-size:.86rem;margin:.2rem 0}}
+th,td{{text-align:left;padding:5px 8px;border-bottom:1px solid #f0e6d6;vertical-align:top}}
+th{{color:#8a8378;font-weight:600;font-size:.74rem;text-transform:uppercase;letter-spacing:.03em}}
+tr:last-child td{{border-bottom:0}}
 .ok{{color:#2e7d32}}.no{{color:#c0392b}}
-button{{border:1px solid #e0d5c4;background:#fff8f1;color:#2e2a24;border-radius:7px;padding:3px 12px;margin:2px 4px 2px 0;cursor:pointer;font-size:.82rem}}
-button:hover{{background:#f7ead9}} input,select{{border:1px solid #e0d5c4;border-radius:7px;padding:4px 8px;font:inherit;font-size:.88rem;background:#fffdf8}}
-.card{{background:#fffdf8;border:1px solid #eadfce;border-radius:12px;padding:.7rem .95rem;margin:.7rem 0;box-shadow:0 1px 3px rgba(250,93,0,.05)}}
-pre{{white-space:pre-wrap;font-size:.83rem;background:#f9f2e7;border-radius:8px;padding:.6rem .8rem;margin:.3rem 0}}
-.muted{{color:#8a8378;font-size:.8rem}} code{{background:#f9f2e7;border-radius:4px;padding:0 4px}}
-</style></head><body>
-<h1>📮 agent post <span class="p">· {esc(title)}</span></h1>
-<div class="sub">store-and-forward mail for the fleet — the post never wakes anyone; boxes are read.</div>
-<nav>{bar}</nav>
-{body}
-</body></html>"""
+button{{border:1px solid #e0d5c4;background:#fffdf8;color:#2e2a24;border-radius:7px;padding:4px 11px;margin:2px 4px 2px 0;cursor:pointer;font-size:.8rem}}
+button:hover{{background:#f7ead9;border-color:#d9cbb6}}
+button.pri{{background:{ACCENT};border-color:{ACCENT};color:#fff}} button.pri:hover{{filter:brightness(.95)}}
+input,select{{border:1px solid #e0d5c4;border-radius:7px;padding:5px 8px;font:inherit;font-size:.86rem;background:#fffdf8;margin:2px 6px 2px 0}}
+input:focus,select:focus{{outline:2px solid #f7c9a8;border-color:{ACCENT}}}
+.card{{background:#fffdf8;border:1px solid #eadfce;border-radius:12px;padding:14px 16px;margin:0 0 14px;box-shadow:0 1px 3px rgba(250,93,0,.05)}}
+.card>b{{display:block;margin-bottom:8px;font-size:.92rem}}
+pre{{white-space:pre-wrap;font-size:.82rem;background:#f9f2e7;border-radius:8px;padding:8px 10px;margin:6px 0}}
+.muted{{color:#8a8378;font-size:.78rem}} code{{background:#f9f2e7;border-radius:4px;padding:1px 5px;font-size:.85em}}
+.pill{{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.72rem;font-weight:600}}
+.pill.ok{{background:#e7f3e8;color:#2e7d32}} .pill.no{{background:#fbe9e7;color:#c0392b}}
+.matrix td{{text-align:center;font-size:.8rem;padding:4px 6px;border:1px solid #f0e6d6}}
+.matrix th{{text-align:center}} .matrix th:first-child,.matrix td:first-child{{text-align:left}}
+.matrix .yes{{color:#2e7d32;font-weight:600}} .matrix .blocked{{color:#c0392b}}
+.mailrow{{display:block;padding:9px 10px;border-bottom:1px solid #f0e6d6;text-decoration:none;color:inherit;border-radius:8px}}
+.mailrow:hover{{background:#f9f2e7}} .mailrow b{{font-weight:600}}
+.unread{{display:inline-block;width:7px;height:7px;border-radius:50%;background:{ACCENT};margin-right:6px;vertical-align:middle}}
+@media(max-width:720px){{.shell{{flex-direction:column}}aside{{width:auto;flex:none;border-right:0;border-bottom:1px solid #eadfce}}
+aside nav{{flex-direction:row;flex-wrap:wrap}}main{{padding:18px}}
+.card{{overflow-x:auto}} table{{min-width:0}} .matrix{{font-size:.72rem}} .matrix th,.matrix td{{padding:3px 4px}}}}
+</style></head><body><div class="shell">
+<aside><div class="brand">📮 agent post</div>{domain}<nav>{bar}</nav></aside>
+<main><h1>{esc(title)}</h1><div class="sub">store-and-forward mail — the post never wakes anyone; boxes are read.</div>
+{body}</main></div></body></html>"""
 
 
 def _html(title: str, body: str, nav_active: str = "") -> HTMLResponse:
@@ -373,7 +458,27 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
     bounced: list = list(errors)
     con = db()
     for t in targets:
-        ok, why = check_route(sender, t)
+        box, domain = split_address(t)
+        if domain and domain != POST_DOMAIN:
+            # federation: whitelist-only. No peer link = no path.
+            peer = peer_for(domain)
+            if not peer:
+                why = f"no peer link to {domain} (whitelist-only federation)"
+                audit(con, sender, sender, t, "deny", why)
+                bounced.append({"to": t, "reason": why})
+                continue
+            envelope = {"from": f"{sender}@{POST_DOMAIN}", "to": box, "to_domain": domain,
+                        "subject": subject, "body": body, "thread_id": thread_id,
+                        "reply_to": reply_to}
+            ok, info = _relay_out(peer, envelope)
+            if not ok:
+                audit(con, sender, sender, t, "deny", f"relay failed: {info}")
+                bounced.append({"to": t, "reason": info})
+                continue
+            audit(con, sender, sender, t, "relayed-out", f"peer={domain}")
+            delivered.append({"to": t, "relayed": True, "peer_id": info})
+            continue
+        ok, why = check_route(sender, box)
         if not ok:
             audit(con, sender, sender, t, "deny", why)
             bounced.append({"to": t, "reason": why})
@@ -381,15 +486,138 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
         mid = uuid.uuid4().hex[:12]
         con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
                     "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
-                    (mid, sender, t, subject, body, thread_id, reply_to, now()))
-        audit(con, sender, sender, t, "allow", subject)
-        delivered.append({"to": t, "id": mid})
+                    (mid, sender, box, subject, body, thread_id, reply_to, now()))
+        audit(con, sender, sender, box, "allow", subject)
+        delivered.append({"to": box, "id": mid})
     con.commit()
     con.close()
     if not delivered:
         return JSONResponse(status_code=403,
                             content={"error": "all recipients refused", "refused": bounced})
     return {"ok": True, "delivered": delivered, "bounced": bounced}
+
+
+@_app.post("/api/relay")
+async def api_relay(request: Request, x_post_signature: str = Header(default="")):
+    """Inbound federation: a linked peer posts a signed envelope for one of our boxes.
+
+    Trust boundary: the HMAC proves the sender is the peer that holds the shared
+    secret. The peer's domain must also be an allow-verdict link here, and the
+    recipient box must accept mail from that peer (inbound allowlist).
+    """
+    raw = await request.body()
+    data = _json_object_body(raw)
+    frm = str(data.get("from", "")).strip().lower()
+    sender_box, sender_domain = split_address(frm)
+    to_box, to_domain = split_address(str(data.get("to", "")))
+    if not sender_domain or not to_box:
+        raise HTTPException(400, "relay needs from=box@domain and to=box")
+    if to_domain and to_domain != POST_DOMAIN:
+        raise HTTPException(400, f"not our domain: {to_domain}")
+    con = db()
+    peer = con.execute("SELECT * FROM peers WHERE domain=? AND verdict='allow'",
+                       (sender_domain,)).fetchone()
+    if not peer:
+        audit(con, "relay", frm, to_box, "deny", f"no peer link for {sender_domain}")
+        con.commit()
+        con.close()
+        raise HTTPException(403, f"no peer link for {sender_domain}")
+    if not hmac.compare_digest(x_post_signature, _sign(peer["secret"], raw)):
+        audit(con, "relay", frm, to_box, "deny", "bad signature")
+        con.commit()
+        con.close()
+        raise HTTPException(403, "bad signature")
+    if not con.execute("SELECT 1 FROM agents WHERE name=?", (to_box,)).fetchone():
+        audit(con, "relay", frm, to_box, "deny", "no such box")
+        con.commit()
+        con.close()
+        raise HTTPException(404, f"no such box: {to_box}")
+    # inbound allowlist: the recipient must accept mail from this peer domain
+    rule = con.execute(
+        "SELECT * FROM routes WHERE owner=? AND direction='receive' AND peer=?",
+        (to_box, f"@peer:{sender_domain}")).fetchone()
+    if rule and rule["verdict"] == "deny":
+        audit(con, "relay", frm, to_box, "deny", f"box blocks {sender_domain}: {rule['reason']}")
+        con.commit()
+        con.close()
+        raise HTTPException(403, f"{to_box} blocks mail from {sender_domain}: {rule['reason']}")
+    body = str(data.get("body", ""))
+    if not body.strip() or len(body.encode()) > BODY_MAX:
+        con.close()
+        raise HTTPException(400 if not body.strip() else 413, "bad body")
+    subject = str(data.get("subject", "")).strip()[:SUBJECT_MAX] or "(no subject)"
+    mid = uuid.uuid4().hex[:12]
+    con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                (mid, frm, to_box, subject, body, str(data.get("thread_id", ""))[:64] or mid,
+                 str(data.get("reply_to", ""))[:64], now()))
+    audit(con, "relay", frm, to_box, "relayed-in", f"peer={sender_domain}")
+    con.commit()
+    con.close()
+    return {"ok": True, "id": mid}
+
+
+def _json_object_body(raw: bytes) -> dict:
+    """Parse a raw body that is already read (for HMAC verification) as a JSON object."""
+    try:
+        data = json.loads(raw.decode() or "null")
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(400, "json body required")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "json body must be an object")
+    return data
+
+
+# ---- public intake: unauthenticated mail to a box explicitly flagged public ----
+# ponytail: in-process token bucket, resets on restart; fine for one post, move to a
+# table or proxy limiter if intake ever gets abused.
+_INTAKE_HITS: dict[str, list[float]] = {}
+INTAKE_PER_MIN = 30
+
+
+def _intake_allowed(ip: str) -> bool:
+    t = time.monotonic()
+    hits = [h for h in _INTAKE_HITS.get(ip, []) if t - h < 60]
+    _INTAKE_HITS[ip] = hits
+    if len(hits) >= INTAKE_PER_MIN:
+        return False
+    hits.append(t)
+    return True
+
+
+@_app.post("/api/intake/{box}")
+async def api_intake(box: str, request: Request):
+    """Anyone can write to a public box (contact@post.example.com) — no key, rate-limited."""
+    box = box.strip().lower()
+    ip = (request.client.host if request.client else "?")
+    if not _intake_allowed(ip):
+        raise HTTPException(429, "too many intake messages; slow down")
+    con = db()
+    row = con.execute("SELECT name, public FROM agents WHERE name=?", (box,)).fetchone()
+    if not row:
+        con.close()
+        raise HTTPException(404, f"no such box: {box}")
+    if not row["public"]:
+        con.close()
+        raise HTTPException(403, f"box {box} is not public (no intake)")
+    data = await _json_object(request)
+    body = str(data.get("body", ""))
+    if not body.strip():
+        con.close()
+        raise HTTPException(400, "body required")
+    if len(body.encode()) > BODY_MAX:
+        con.close()
+        raise HTTPException(413, f"body exceeds {BODY_MAX} bytes")
+    subject = str(data.get("subject", "")).strip()[:SUBJECT_MAX] or "(no subject)"
+    frm = str(data.get("from", "")).strip()[:80] or "anonymous"
+    mid = uuid.uuid4().hex[:12]
+    con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                (mid, f"intake:{frm}", box, subject, body, mid, "", now()))
+    audit(con, f"intake:{ip}", frm, box, "intake", subject)
+    con.commit()
+    con.close()
+    return {"ok": True, "id": mid}
 
 
 @_app.get("/api/inbox")
@@ -436,10 +664,57 @@ async def api_ack(request: Request, x_post_key: str = Header(default="")):
 
 
 def _acked(con: sqlite3.Connection, me: str, ids: list, t: int):
-    marks = ",".join("?" for _ in ids)
+    marks = ", ".join("?" for _ in ids)
     return con.execute(
         f"UPDATE messages SET acked_at=? WHERE recipient=? AND acked_at IS NULL AND id IN ({marks})",
         (t, me, *ids))
+
+
+@_app.get("/api/sent")
+def api_sent(limit: int = 100, x_post_key: str = Header(default="")):
+    """Mail you sent (your box only — same key, the other half of the story)."""
+    me = agent_by_key(x_post_key)
+    if not me:
+        raise HTTPException(401, "missing or unknown X-Post-Key")
+    limit = max(1, min(limit, 200))
+    con = db()
+    rows = [dict(r) for r in con.execute(
+        "SELECT * FROM messages WHERE sender=? ORDER BY created_at DESC, id DESC LIMIT ?",
+        (me, limit))]
+    con.close()
+    return {"count": len(rows), "messages": rows}
+
+
+@_app.get("/api/thread/{thread_id}")
+def api_thread(thread_id: str, x_post_key: str = Header(default="")):
+    """A whole thread you take part in (sent or received). 404 if you are not on it."""
+    me = agent_by_key(x_post_key)
+    if not me:
+        raise HTTPException(401, "missing or unknown X-Post-Key")
+    con = db()
+    rows = [dict(r) for r in con.execute(
+        "SELECT * FROM messages WHERE thread_id=? ORDER BY created_at, id", (thread_id,))]
+    con.close()
+    if not rows:
+        raise HTTPException(404, "no such thread")
+    if not any(m["sender"] == me or m["recipient"] == me for m in rows):
+        raise HTTPException(404, "no such thread")  # do not leak other agents' threads
+    return {"thread_id": thread_id, "count": len(rows), "messages": rows}
+
+
+@_app.post("/api/rotate-key")
+async def api_rotate_key(request: Request, x_post_key: str = Header(default="")):
+    """Mint a fresh key for your own box; the old one stops working immediately."""
+    me = _auth_agent(request, x_post_key)
+    con = db()
+    key = secrets.token_hex(32)
+    con.execute("UPDATE agents SET key_hash=? WHERE name=?",
+                (hashlib.sha256(key.encode()).hexdigest(), me))
+    _write_keys({me: key})
+    audit(con, me, me, "", "changed", "key rotated")
+    con.commit()
+    con.close()
+    return {"ok": True, "name": me, "key": key}
 
 
 # ---------- admin auth ----------
@@ -499,18 +774,25 @@ def admin_home(request: Request, auth: str = ""):
                                   (b["name"],)).fetchone()["c"]
     con.close()
     rows = "".join(
-        f"<tr><td><b>{esc(b['name'])}</b>{'@' + esc(b['host']) if b['host'] else ''}</td>"
+        f"<tr><td><b>{esc(b['name'])}</b>{'@' + esc(b['host']) if b['host'] else ''}"
+        f"{' <span class=ok>public</span>' if b.get('public') else ''}</td>"
         f"<td>{b['unseen']}</td><td class='muted'>{disp(b['created_at'])}</td>"
-        f"<td><form method='post' action='/admin/box/revoke'><input type='hidden' name='name' value='{esc(b['name'])}'>"
+        f"<td><form method='post' action='/admin/box/public' style='display:inline'>"
+        f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
+        f"<input type='hidden' name='public' value='{'0' if b.get('public') else '1'}'>"
+        f"<button>{'close intake' if b.get('public') else 'open intake'}</button></form>"
+        f"<form method='post' action='/admin/box/revoke' style='display:inline'>"
+        f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
         f"<button>revoke</button></form></td></tr>"
         for b in boxes)
-    return _html("boxes", f"""
-<div class="card"><b>Fleet boxes</b>
+    return _html("Boxes", f"""
+<div class="card"><b>Boxes</b>
 <table><tr><th>box</th><th>unseen</th><th>since</th><th></th></tr>{rows}</table></div>
 <div class="card"><b>Mint a box</b> <span class="muted">(key is shown once and stored in data/keys.json)</span>
 <form method="post" action="/admin/box/mint">
-name <input name="name" required pattern="[a-z0-9_-]+" placeholder="slug"> 
-host <input name="host" placeholder="hostname / …"> <button>mint</button></form></div>
+name <input name="name" required pattern="[a-z0-9_-]+" placeholder="slug">
+host <input name="host" placeholder="hostname / …">
+<button class="pri">mint</button></form></div>
 """, "boxes")
 
 
@@ -530,7 +812,7 @@ async def admin_mint(request: Request):
     audit(con, ADMIN_ACTOR, "", name, "changed", f"box minted (host={host or '?'})")
     con.commit()
     con.close()
-    return _html("minted", f"""<div class="card"><b>Box <code>{esc(name)}</code> minted.</b>
+    return _html("Box minted", f"""<div class="card"><b>Box <code>{esc(name)}</code> minted.</b>
 <div class="m">Key (shown this once; also in data/keys.json):</div>
 <pre>{esc(key)}</pre>
 <p class="muted">Deliver in the agent's env as <code>POSTKEY={esc(name)}</code> value or set POSTKEY in its .env;
@@ -545,6 +827,23 @@ async def admin_revoke(request: Request):
     con = db()
     if con.execute("DELETE FROM agents WHERE name=?", (name,)).rowcount:
         audit(con, ADMIN_ACTOR, name, "", "changed", "box revoked")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin", 303)
+
+
+@_app.post("/admin/box/public")
+async def admin_box_public(request: Request):
+    """Open or close a box's public intake (contact@post.example.com)."""
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    public = 1 if str(form.get("public", "0")) == "1" else 0
+    con = db()
+    if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+        con.execute("UPDATE agents SET public=? WHERE name=?", (public, name))
+        audit(con, ADMIN_ACTOR, name, "", "changed",
+              "public intake opened" if public else "public intake closed")
     con.commit()
     con.close()
     return RedirectResponse("/admin", 303)
@@ -572,11 +871,11 @@ def admin_routes(request: Request, auth: str = ""):
                 continue
             s_ok, _ = check_route(a, b_)
             r_ok, _ = check_route(b_, a)
-            row += (f"<td><span class='{'ok' if s_ok else 'no'}'>→{'✓' if s_ok else '✗'}</span> "
-                    f"<span class='{'ok' if r_ok else 'no'}'>←{'✓' if r_ok else '✗'}</span></td>")
+            row += (f"<td><span class='{'yes' if s_ok else 'blocked'}'>→{'✓' if s_ok else '✗'}</span> "
+                    f"<span class='{'yes' if r_ok else 'blocked'}'>←{'✓' if r_ok else '✗'}</span></td>")
         row += "</tr>"
         cells.append(row)
-    table = f"<table>{head}{''.join(cells)}</table>"
+    table = f"<table class='matrix'>{head}{''.join(cells)}</table>"
     rule_rows = "".join(
         f"<tr><td>{esc(r['owner'])}</td><td>{esc(r['direction'])}</td><td><code>{esc(r['peer'])}</code></td>"
         f"<td class='{'ok' if r['verdict']=='allow' else 'no'}'>{esc(r['verdict'])}</td>"
@@ -595,7 +894,7 @@ peer <input name="peer" required placeholder="name, @group, or *"> verdict
 <select name="verdict"><option>allow</option><option>deny</option></select>
 reason <input name="reason" placeholder="why (audited)">
 <button>set</button></form></div>"""
-    return _html("routes", f"<div class='card'>{legend}{table}</div>"
+    return _html("Routes", f"<div class='card'>{legend}{table}</div>"
                  f"<div class='card'><b>Rules</b><table><tr><th>owner</th><th>dir</th><th>peer</th>"
                  f"<th>verdict</th><th>reason</th><th></th></tr>{rule_rows}</table></div>{form}", "routes")
 
@@ -610,6 +909,10 @@ def _validate_rule(con: sqlite3.Connection, owner: str, peer: str,
     if not con.execute("SELECT 1 FROM agents WHERE name=?", (owner,)).fetchone():
         raise HTTPException(400, f"no such box: {owner}")
     if peer == "*":
+        return
+    if peer.startswith("@peer:"):
+        if not con.execute("SELECT 1 FROM peers WHERE domain=?", (peer[6:],)).fetchone():
+            raise HTTPException(400, f"no peer link for {peer[6:]}")
         return
     if peer.startswith("@"):
         if not con.execute("SELECT 1 FROM groups_ WHERE name=?", (peer[1:],)).fetchone():
@@ -669,6 +972,77 @@ async def admin_rule_clear(request: Request):
     return RedirectResponse("/admin/routes", 303)
 
 
+# ---------- admin: peers (federation links) ----------
+
+@_app.get("/admin/peers")
+def admin_peers(request: Request, auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    rows = [dict(r) for r in con.execute("SELECT * FROM peers ORDER BY domain")]
+    con.close()
+    trs = "".join(
+        f"<tr><td><b>{esc(p['domain'])}</b></td><td class='muted'>{esc(p['base_url'])}</td>"
+        f"<td class='{'ok' if p['verdict']=='allow' else 'no'}'>{esc(p['verdict'])}</td>"
+        f"<td class='muted'>{esc(p['reason'])} {disp(p['changed_at'])}</td>"
+        f"<td><form method='post' action='/admin/peer/remove'><input type='hidden' name='domain' "
+        f"value='{esc(p['domain'])}'><button>remove</button></form></td></tr>"
+        for p in rows) or "<tr><td colspan='5' class='muted'>no peer links — federation is closed</td></tr>"
+    form = """<div class="card"><b>Add a peer link</b>
+<div class="muted">Whitelist-only: a domain with no link cannot send to or receive from this post.</div>
+<form method="post" action="/admin/peer/add">
+domain <input name="domain" required placeholder="post.friend.com">
+base url <input name="base_url" required placeholder="https://post.friend.com">
+shared secret <input name="secret" required placeholder="both sides paste the same value">
+reason <input name="reason" placeholder="why (audited)">
+<button>link</button></form></div>"""
+    note = (f"<div class='card'><b>This post's domain</b>: <code>{esc(POST_DOMAIN or '(POST_DOMAIN not set)')}</code>"
+            "<div class='muted'>Outbound mail to <code>box@domain</code> uses a link below. Inbound "
+            "mail from a linked domain needs a receive rule <code>@peer:domain</code> on the box "
+            "(default: allowed once linked).</div></div>")
+    return _html("Peers", note + f"<div class='card'><b>Peer links</b><table>"
+                 f"<tr><th>domain</th><th>base url</th><th>verdict</th><th>reason</th><th></th></tr>"
+                 f"{trs}</table></div>{form}", "peers")
+
+
+@_app.post("/admin/peer/add")
+async def admin_peer_add(request: Request):
+    admin_api(request)
+    form = await request.form()
+    domain = str(form.get("domain", "")).strip().lower()
+    base_url = str(form.get("base_url", "")).strip().rstrip("/")
+    secret = str(form.get("secret", "")).strip()
+    reason = str(form.get("reason", "")).strip()[:200]
+    if not re.fullmatch(r"[a-z0-9.-]{1,100}", domain) or not domain:
+        raise HTTPException(400, "domain must be a hostname")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "base_url must start with http:// or https://")
+    if len(secret) < 16:
+        raise HTTPException(400, "shared secret must be at least 16 chars")
+    con = db()
+    con.execute("DELETE FROM peers WHERE domain=?", (domain,))
+    con.execute("INSERT INTO peers(domain,base_url,secret,verdict,reason,changed_at) "
+                "VALUES(?,?,?,?,?,?)", (domain, base_url, secret, "allow", reason, now()))
+    audit(con, ADMIN_ACTOR, domain, "", "changed", f"peer link added ({base_url})")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/peers", 303)
+
+
+@_app.post("/admin/peer/remove")
+async def admin_peer_remove(request: Request):
+    admin_api(request)
+    form = await request.form()
+    domain = str(form.get("domain", "")).strip().lower()
+    con = db()
+    con.execute("DELETE FROM peers WHERE domain=?", (domain,))
+    audit(con, ADMIN_ACTOR, domain, "", "changed", "peer link removed")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/peers", 303)
+
+
 # ---------- admin: groups ----------
 
 @_app.get("/admin/groups")
@@ -694,7 +1068,7 @@ def admin_groups(request: Request, auth: str = ""):
 <form method='post' action='/admin/group/delete' style='display:inline'>
 <input type='hidden' name='grp' value='{esc(g['name'])}'><button>delete group</button></form></div>"""
         for g in groups) or "<div class='sub'>no groups yet.</div>"
-    return _html("groups", out + """<div class="card"><b>New group</b>
+    return _html("Groups", out + """<div class="card"><b>New group</b>
 <form method="post" action="/admin/group/new">name <input name="name" required pattern="[a-z0-9_-]+">
 <button>create</button></form></div>""", "groups")
 
@@ -777,8 +1151,8 @@ def admin_audit(request: Request, verdict: str = "", actor: str = "", auth: str 
         for r in rows) or "<tr><td colspan='6' class='muted'>no entries</td></tr>"
     filters = (f'<form method="get" action="/admin/audit">verdict <input name="verdict" value="{esc(verdict)}" size="8"> '
                f'actor <input name="actor" value="{esc(actor)}" size="10"> <button>filter</button></form>')
-    return _html("audit", filters + f"""<table><tr><th>when</th><th>actor</th><th>sender</th>
-<th>recipient</th><th>verdict</th><th>reason</th></tr>{trs}</table>""", "audit")
+    return _html("Audit", f"<div class='card'>{filters}<table><tr><th>when</th><th>actor</th><th>sender</th>"
+                 f"<th>recipient</th><th>verdict</th><th>reason</th></tr>{trs}</table></div>", "audit")
 
 
 @_app.get("/admin/messages")
@@ -792,7 +1166,7 @@ def admin_messages(request: Request, thread: str = "", sender: str = "", auth: s
             "SELECT * FROM messages WHERE thread_id=? ORDER BY created_at", (thread,))]
         if not msgs:
             con.close()
-            return _html("mail", "<div class='sub'>no such thread.</div><a href='/admin/messages'>← index</a>", "mail")
+            return _html("Mail", "<div class='sub'>no such thread.</div><a href='/admin/messages'>← index</a>", "mail")
         # auditing is itself audited: log the view
         audit(con, ADMIN_ACTOR, "", thread, "viewed", f"thread read ({len(msgs)} messages)")
         con.commit()
@@ -819,8 +1193,9 @@ def admin_messages(request: Request, thread: str = "", sender: str = "", auth: s
         for r in rows) or "<tr><td colspan='5' class='muted'>no mail yet</td></tr>"
     search = (f'<form method="get" action="/admin/messages">sender <input name="sender" value="{esc(sender)}" size="10">'
               " <button>filter</button></form>")
-    return _html("mail", search + f"""<table><tr><th>last</th><th>sender</th><th>subject</th>
-<th>msgs</th><th></th></tr>{trs}</table><div class='muted'>reads are logged as <code>viewed</code> rows.</div>""", "mail")
+    return _html("Mail", f"<div class='card'>{search}<table><tr><th>last</th><th>sender</th><th>subject</th>"
+                 f"<th>msgs</th><th></th></tr>{trs}</table><div class='muted'>reads are logged as "
+                 f"<code>viewed</code> rows.</div></div>", "mail")
 
 
 # ---------- admin API (rollout scripts) ----------
@@ -837,8 +1212,9 @@ async def api_admin_box(request: Request, x_post_token: str = Header(default="")
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         con.close()
         return {"ok": False, "error": "exists"}
-    key = _mint(con, name, str(data.get("host", ""))[:40])
-    audit(con, ADMIN_ACTOR, "", name, "changed", f"box minted via api (host={data.get('host', '?')})")
+    key = _mint(con, name, str(data.get("host", ""))[:40], 1 if data.get("public") else 0)
+    audit(con, ADMIN_ACTOR, "", name, "changed",
+          f"box minted via api (host={data.get('host', '?')}, public={bool(data.get('public'))})")
     con.commit()
     con.close()
     return {"ok": True, "name": name, "key": key}
@@ -864,6 +1240,41 @@ async def api_admin_rule(request: Request, x_post_token: str = Header(default=""
     con.commit()
     con.close()
     return {"ok": True}
+
+
+@_app.post("/api/admin/peer")
+async def api_admin_peer(request: Request, x_post_token: str = Header(default="")):
+    """Scriptable peer link: {domain, base_url, secret, verdict?, reason?}. Remove with verdict='remove'."""
+    if not _token_eq(x_post_token, POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    data = await _json_object(request)
+    domain = str(data.get("domain", "")).strip().lower()
+    if not re.fullmatch(r"[a-z0-9.-]{1,100}", domain) or not domain:
+        raise HTTPException(400, "domain must be a hostname")
+    con = db()
+    if str(data.get("verdict", "allow")).strip() == "remove":
+        con.execute("DELETE FROM peers WHERE domain=?", (domain,))
+        audit(con, ADMIN_ACTOR, domain, "", "changed", "peer link removed via api")
+        con.commit()
+        con.close()
+        return {"ok": True, "removed": domain}
+    base_url = str(data.get("base_url", "")).strip().rstrip("/")
+    secret = str(data.get("secret", "")).strip()
+    if not base_url.startswith(("http://", "https://")) or len(secret) < 16:
+        con.close()
+        raise HTTPException(400, "need base_url (http/https) and a secret of 16+ chars")
+    verdict = str(data.get("verdict", "allow")).strip()
+    if verdict not in ("allow", "deny"):
+        con.close()
+        raise HTTPException(400, "verdict must be allow or deny")
+    con.execute("DELETE FROM peers WHERE domain=?", (domain,))
+    con.execute("INSERT INTO peers(domain,base_url,secret,verdict,reason,changed_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (domain, base_url, secret, verdict, str(data.get("reason", ""))[:200], now()))
+    audit(con, ADMIN_ACTOR, domain, "", "changed", f"peer link {verdict} ({base_url}) via api")
+    con.commit()
+    con.close()
+    return {"ok": True, "domain": domain, "verdict": verdict}
 
 
 def main():
