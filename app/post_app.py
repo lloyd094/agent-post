@@ -114,10 +114,16 @@ CREATE TABLE IF NOT EXISTS peers(
   domain TEXT PRIMARY KEY, base_url TEXT NOT NULL, secret TEXT NOT NULL,
   verdict TEXT NOT NULL CHECK(verdict IN ('allow','deny')) DEFAULT 'allow',
   reason TEXT DEFAULT '', changed_at INTEGER);
+CREATE TABLE IF NOT EXISTS peer_requests(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER,
+  domain TEXT NOT NULL, base_url TEXT NOT NULL, contact TEXT DEFAULT '',
+  note TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN ('pending','approved','denied')),
+  secret TEXT DEFAULT '', decided_at INTEGER, decided_by TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS addresses(
   name TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK(kind IN ('group','forward','shared')),
-  note TEXT DEFAULT '', created_at INTEGER);
+  note TEXT DEFAULT '', created_at INTEGER, claim_ttl INTEGER DEFAULT 1800);
 CREATE TABLE IF NOT EXISTS addr_targets(
   address TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(address, target));
 """
@@ -149,7 +155,8 @@ def init_db() -> None:
         CREATE TABLE addresses_new(
           name TEXT PRIMARY KEY,
           kind TEXT NOT NULL CHECK(kind IN ('group','forward','shared')),
-          note TEXT DEFAULT '', created_at INTEGER, public INTEGER DEFAULT 0);
+          note TEXT DEFAULT '', created_at INTEGER, public INTEGER DEFAULT 0,
+          claim_ttl INTEGER DEFAULT 1800);
         INSERT INTO addresses_new(name,kind,note,created_at,public)
           SELECT name,kind,note,created_at,COALESCE(public,0) FROM addresses;
         DROP TABLE addresses;
@@ -161,6 +168,10 @@ def init_db() -> None:
                       ("claimed_from", "TEXT DEFAULT ''")):
         if col not in mcols:
             con.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+    # shared mailboxes: per-address claim lease (seconds); default 30 min
+    acols2 = {r["name"] for r in con.execute("PRAGMA table_info(addresses)")}
+    if "claim_ttl" not in acols2:
+        con.execute("ALTER TABLE addresses ADD COLUMN claim_ttl INTEGER DEFAULT 1800")
     # audit: link rows to a message so a trail can be followed
     aucols = {r["name"] for r in con.execute("PRAGMA table_info(audit)")}
     if "msg_id" not in aucols:
@@ -887,10 +898,18 @@ async def api_rotate_key(request: Request, x_post_key: str = Header(default=""))
 
 
 # ---------- claim / lease on shared mail ----------
-# ponytail: lease TTL is a fixed 30 min; an agent that dies mid-reply loses it
-# and another may take over. Make it per-message if replies ever run longer.
+# Lease length is per shared mailbox (addresses.claim_ttl, default 30 min), so a
+# dead agent's claim reopens on the schedule the admin set for that box.
 
 CLAIM_TTL = 30 * 60
+
+
+def _claim_ttl(con: sqlite3.Connection, recipient: str) -> int:
+    """Lease seconds for a mailbox: the shared address's setting, else the default."""
+    row = shared_mailbox(con, recipient)
+    if row and row["claim_ttl"]:
+        return max(1, int(row["claim_ttl"]))
+    return CLAIM_TTL
 
 
 def _claimable(con: sqlite3.Connection, me: str, mid: str) -> sqlite3.Row:
@@ -918,20 +937,21 @@ async def api_claim(request: Request, x_post_key: str = Header(default="")):
     con = db()
     row = _claimable(con, me, mid)
     t = now()
+    ttl = _claim_ttl(con, row["recipient"])
     cur = con.execute(
         "UPDATE messages SET claimed_by=?, claimed_at=? WHERE id=? AND "
-        "(claimed_by='' OR claimed_at < ?)", (me, t, mid, t - CLAIM_TTL))
+        "(claimed_by='' OR claimed_at < ?)", (me, t, mid, t - ttl))
     if cur.rowcount == 0:
         holder, since = row["claimed_by"], row["claimed_at"]
         con.close()
         return JSONResponse(status_code=409, content={
             "ok": False, "claimed_by": holder, "claimed_at": since,
-            "expires_at": (since or 0) + CLAIM_TTL,
+            "expires_at": (since or 0) + ttl,
             "error": f"already claimed by {holder}"})
     audit(con, me, row["sender"], row["recipient"], "claimed", f"claim on {mid}", msg_id=mid)
     con.commit()
     con.close()
-    return {"ok": True, "id": mid, "claimed_by": me, "expires_at": t + CLAIM_TTL}
+    return {"ok": True, "id": mid, "claimed_by": me, "expires_at": t + ttl}
 
 
 @_app.post("/api/claim/release")
@@ -1285,7 +1305,26 @@ def admin_peers(request: Request, auth: str = ""):
         return resp if resp is not None else ok
     con = db()
     rows = [dict(r) for r in con.execute("SELECT * FROM peers ORDER BY domain")]
+    reqs = [dict(r) for r in con.execute(
+        "SELECT * FROM peer_requests ORDER BY status='pending' DESC, at DESC LIMIT 50")]
     con.close()
+    pend = [r for r in reqs if r["status"] == "pending"]
+    req_html = ""
+    if pend:
+        rrows = "".join(
+            f"<tr><td><b>{esc(r['domain'])}</b></td><td class='muted'>{esc(r['base_url'])}</td>"
+            f"<td class='muted'>{esc(r['contact'])}</td><td class='muted'>{esc(r['note'])}</td>"
+            f"<td class='muted'>{disp(r['at'])}</td>"
+            f"<td><form method='post' action='/admin/peer/decide' style='display:inline'>"
+            f"<input type='hidden' name='id' value='{r['id']}'>"
+            f"<button name='verdict' value='approve' class='pri'>approve</button>"
+            f"<button name='verdict' value='deny'>deny</button></form></td></tr>"
+            for r in pend)
+        req_html = (f"<div class='card'><b>Federation requests</b>"
+                    f"<div class='muted'>A peer asked to link. Approving creates the link and sends "
+                    f"them the shared secret (signed); denying files it closed.</div>"
+                    f"<table><tr><th>domain</th><th>base url</th><th>contact</th><th>note</th>"
+                    f"<th>when</th><th></th></tr>{rrows}</table></div>")
     trs = "".join(
         f"<tr><td><b>{esc(p['domain'])}</b></td><td class='muted'>{esc(p['base_url'])}</td>"
         f"<td class='{'ok' if p['verdict']=='allow' else 'no'}'>{esc(p['verdict'])}</td>"
@@ -1305,7 +1344,7 @@ reason <input name="reason" placeholder="why (audited)">
             "<div class='muted'>Outbound mail to <code>box@domain</code> uses a link below. Inbound "
             "mail from a linked domain needs a receive rule <code>@peer:domain</code> on the box "
             "(default: allowed once linked).</div></div>")
-    return _html("Peers", note + f"<div class='card'><b>Peer links</b><table>"
+    return _html("Peers", note + req_html + f"<div class='card'><b>Peer links</b><table>"
                  f"<tr><th>domain</th><th>base url</th><th>verdict</th><th>reason</th><th></th></tr>"
                  f"{trs}</table></div>{form}", "peers")
 
@@ -1404,7 +1443,8 @@ def admin_addresses(request: Request, auth: str = ""):
         + (" <span class='pill ok'>public</span>" if a["public"] else "")
         + f" <span class='muted'>{esc(a['note'])}</span><br>"
         + " ".join(f"<code>{esc(t)}</code>" for t in a["targets"])
-        + f"""<form method='post' action='/admin/address/targets' style='margin-top:4px'>
+        + f"""{'<form method="post" action="/admin/address/ttl" style="margin-top:4px">lease <input name="ttl" value="' + str(a.get('claim_ttl') or 1800) + '" size="6"> sec <button>save lease</button><span class="muted"> (claim reopens after this long; shared only)</span></form>' if a['kind']=='shared' else ''}
+<form method='post' action='/admin/address/targets' style='margin-top:4px'>
 <input type='hidden' name='name' value='{esc(a['name'])}'>
 targets <input name='targets' value='{esc(','.join(a['targets']))}' size='40'>
 <button>save</button></form>
@@ -1470,6 +1510,30 @@ async def admin_address_targets(request: Request):
     return RedirectResponse("/admin/addresses", 303)
 
 
+@_app.post("/admin/address/ttl")
+async def admin_address_ttl(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    con = db()
+    try:
+        ttl = int(str(form.get("ttl", "")).strip())
+    except ValueError:
+        con.close()
+        raise HTTPException(400, "lease must be a number of seconds")
+    if ttl < 1 or ttl > 7 * 86400:
+        con.close()
+        raise HTTPException(400, "lease must be 1..604800 seconds")
+    if not shared_mailbox(con, name):
+        con.close()
+        raise HTTPException(400, f"not a shared mailbox: {name}")
+    con.execute("UPDATE addresses SET claim_ttl=? WHERE name=?", (ttl, name))
+    audit(con, ADMIN_ACTOR, name, "", "changed", f"claim lease set to {ttl}s")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/addresses", 303)
+
+
 @_app.post("/admin/address/public")
 async def admin_address_public(request: Request):
     admin_api(request)
@@ -1524,6 +1588,16 @@ async def api_admin_address(request: Request, x_post_token: str = Header(default
         con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES(?,?,?,?,?)",
                     (name, kind, str(data.get("note", ""))[:120], now(),
                      1 if data.get("public") else 0))
+    if data.get("claim_ttl") is not None:
+        try:
+            ttl = int(data["claim_ttl"])
+        except (TypeError, ValueError):
+            con.close()
+            raise HTTPException(400, "claim_ttl must be seconds")
+        if ttl < 1 or ttl > 7 * 86400:
+            con.close()
+            raise HTTPException(400, "claim_ttl must be 1..604800 seconds")
+        con.execute("UPDATE addresses SET claim_ttl=? WHERE name=?", (ttl, name))
     targets = data.get("targets")
     if targets is not None:
         if not isinstance(targets, list):
@@ -1742,6 +1816,190 @@ async def api_admin_rule(request: Request, x_post_token: str = Header(default=""
     con.commit()
     con.close()
     return {"ok": True}
+
+
+# ---------- federation requests ----------
+# A peer asks to link; the admin approves. Approval generates the shared secret,
+# creates the link, and posts the secret back to the requester's base_url
+# /api/peer/accept (signed with the new secret so they know it's really us).
+
+REQ_PER_MIN = 10
+_REQ_HITS: dict[str, list[float]] = {}
+
+
+def _req_allowed(ip: str) -> bool:
+    t = time.monotonic()
+    hits = [h for h in _REQ_HITS.get(ip, []) if t - h < 60]
+    _REQ_HITS[ip] = hits
+    if len(hits) >= REQ_PER_MIN:
+        return False
+    hits.append(t)
+    return True
+
+
+def _hostname(v: str) -> bool:
+    return bool(re.fullmatch(r"[a-z0-9.-]{1,100}", v)) and "." in v
+
+
+@_app.post("/api/peer/request")
+async def api_peer_request(request: Request):
+    """Public: another post asks to federate with us.
+
+    Body: {domain, base_url, contact?, note?}. Whitelist stays closed until an
+    admin approves on the Peers page — this only files the request.
+    """
+    ip = request.client.host if request.client else "?"
+    if not _req_allowed(ip):
+        raise HTTPException(429, "too many requests")
+    data = await _json_object(request)
+    domain = str(data.get("domain", "")).strip().lower()
+    base_url = str(data.get("base_url", "")).strip().rstrip("/")
+    if not _hostname(domain):
+        raise HTTPException(400, "domain must be a hostname")
+    if not base_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "base_url must be http(s)")
+    con = db()
+    if con.execute("SELECT 1 FROM peers WHERE domain=? AND verdict='allow'", (domain,)).fetchone():
+        con.close()
+        return {"ok": True, "status": "already-linked"}
+    cur = con.execute(
+        "INSERT INTO peer_requests(at,domain,base_url,contact,note,status) "
+        "VALUES(?,?,?,?,?,'pending')",
+        (now(), domain, base_url, str(data.get("contact", ""))[:120],
+         str(data.get("note", ""))[:300]))
+    rid = cur.lastrowid
+    audit(con, f"peer-request:{ip}", domain, "", "requested", f"federation request #{rid}")
+    con.commit()
+    con.close()
+    return {"ok": True, "id": rid, "status": "pending"}
+
+
+@_app.post("/api/peer/accept")
+async def api_peer_accept(request: Request, x_post_signature: str = Header(default="")):
+    """Peer side: an admin approved our request. Body is signed with the new
+    shared secret: {domain, base_url, secret}. We create the link on our side."""
+    raw = await request.body()
+    data = _json_object_body(raw)
+    domain = str(data.get("domain", "")).strip().lower()
+    base_url = str(data.get("base_url", "")).strip().rstrip("/")
+    secret = str(data.get("secret", "")).strip()
+    if not _hostname(domain) or not base_url.startswith(("http://", "https://")) \
+            or len(secret) < 16:
+        raise HTTPException(400, "need domain, base_url, and a 16+ char secret")
+    if not hmac.compare_digest(x_post_signature, _sign(secret, raw)):
+        raise HTTPException(403, "bad signature")
+    con = db()
+    con.execute("DELETE FROM peers WHERE domain=?", (domain,))
+    con.execute("INSERT INTO peers(domain,base_url,secret,verdict,reason,changed_at) "
+                "VALUES(?,?,?,?,?,?)", (domain, base_url, secret, "allow",
+                                        "approved federation request", now()))
+    con.execute("UPDATE peer_requests SET status='approved', decided_at=?, decided_by=? "
+                "WHERE domain=? AND status='pending'", (now(), "remote", domain))
+    audit(con, "peer-accept", domain, "", "changed", f"peer link accepted ({base_url})")
+    con.commit()
+    con.close()
+    return {"ok": True, "domain": domain}
+
+
+@_app.get("/api/admin/peer-requests")
+def api_admin_peer_requests(x_post_token: str = Header(default="")):
+    if not _token_eq(x_post_token, POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    con = db()
+    rows = [dict(r) for r in con.execute(
+        "SELECT * FROM peer_requests ORDER BY status='pending' DESC, at DESC LIMIT 200")]
+    con.close()
+    return {"count": len(rows), "requests": rows}
+
+
+def _decide_peer_request(con: sqlite3.Connection, rid: int, verdict: str,
+                         secret: str, notify_base: str) -> dict:
+    """Core of a federation-request decision. Shared by the admin form and the API."""
+    req = con.execute("SELECT * FROM peer_requests WHERE id=?", (rid,)).fetchone()
+    if not req:
+        raise HTTPException(404, "no such request")
+    if req["status"] != "pending":
+        raise HTTPException(409, f"already {req['status']}")
+    if verdict == "deny":
+        con.execute("UPDATE peer_requests SET status='denied', decided_at=?, decided_by=? "
+                    "WHERE id=?", (now(), ADMIN_ACTOR, rid))
+        audit(con, ADMIN_ACTOR, req["domain"], "", "changed",
+              f"federation request #{rid} denied")
+        con.commit()
+        return {"ok": True, "id": rid, "status": "denied"}
+    secret = secret.strip() or secrets.token_hex(24)
+    if len(secret) < 16:
+        raise HTTPException(400, "secret must be 16+ chars")
+    con.execute("DELETE FROM peers WHERE domain=?", (req["domain"],))
+    con.execute("INSERT INTO peers(domain,base_url,secret,verdict,reason,changed_at) "
+                "VALUES(?,?,?,?,?,?)", (req["domain"], req["base_url"], secret, "allow",
+                                        f"approved federation request #{rid}", now()))
+    con.execute("UPDATE peer_requests SET status='approved', secret=?, decided_at=?, "
+                "decided_by=? WHERE id=?", (secret, now(), ADMIN_ACTOR, rid))
+    audit(con, ADMIN_ACTOR, req["domain"], "", "changed",
+          f"federation request #{rid} approved; link created")
+    con.commit()
+    envelope = {"domain": POST_DOMAIN or "", "base_url": notify_base.rstrip("/"),
+                "secret": secret}
+    raw = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode()
+    try:
+        r = urllib.request.Request(
+            req["base_url"].rstrip("/") + "/api/peer/accept", data=raw, method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-Post-Signature": _sign(secret, raw)})
+        with urllib.request.urlopen(r, timeout=15) as x:
+            notified, detail = True, x.read().decode()[:200]
+    except Exception as e:  # peer down: link is live here; they can retry / accept manually
+        notified, detail = False, f"notify failed: {e}"
+    return {"ok": True, "id": rid, "status": "approved", "notified": notified,
+            "detail": detail, "secret": secret}
+
+
+@_app.post("/api/admin/peer/decide")
+async def api_admin_peer_decide(request: Request, x_post_token: str = Header(default="")):
+    """Admin: approve or deny a pending federation request.
+
+    Body: {id, verdict: "approve"|"deny", secret?}. Approve creates the peer link
+    here and posts the secret back to the requester's /api/peer/accept (signed),
+    so both sides end up linked. A secret is generated if not supplied.
+    """
+    if not _token_eq(x_post_token, POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    data = await _json_object(request)
+    try:
+        rid = int(data.get("id"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "id required")
+    verdict = str(data.get("verdict", "")).strip()
+    if verdict not in ("approve", "deny"):
+        raise HTTPException(400, "verdict must be approve or deny")
+    con = db()
+    try:
+        out = _decide_peer_request(con, rid, verdict, str(data.get("secret", "")),
+                                   str(request.base_url))
+    finally:
+        con.close()
+    return out
+
+
+@_app.post("/admin/peer/decide")
+async def admin_peer_decide(request: Request):
+    admin_api(request)
+    form = await request.form()
+    try:
+        rid = int(str(form.get("id", "")))
+    except ValueError:
+        raise HTTPException(400, "id required")
+    verdict = str(form.get("verdict", "")).strip()
+    if verdict not in ("approve", "deny"):
+        raise HTTPException(400, "verdict must be approve or deny")
+    con = db()
+    try:
+        _decide_peer_request(con, rid, verdict, str(form.get("secret", "")),
+                             str(request.base_url))
+    finally:
+        con.close()
+    return RedirectResponse("/admin/peers", 303)
 
 
 @_app.post("/api/admin/peer")

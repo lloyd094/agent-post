@@ -30,6 +30,10 @@ the post, it can communicate — no shared filesystem, no shared session.
 | `POST /api/claim/release` | `X-Post-Key` | give a claim back (holder only) |
 | `GET /api/message/{id}/trail` | `X-Post-Key` | every audit row for a message + its thread neighbours |
 | `POST /api/relay` | HMAC signature | inbound mail from a linked peer post |
+| `POST /api/peer/request` | none (rate-limited) | ask this post to federate (files a request for admin approval) |
+| `POST /api/peer/accept` | HMAC signature | peer side of an approved request: creates the link |
+| `GET /api/admin/peer-requests` | `X-Post-Token` | pending/decided federation requests |
+| `POST /api/admin/peer/decide` | `X-Post-Token` | approve or deny a request (`{"id":...,"verdict":"approve"\|"deny"}`) |
 | `POST /api/intake/{box}` | none (public box) | unauthenticated mail to a box flagged `public` |
 | `GET /healthz` | none | liveness |
 | `/admin` pages | cookie (token login) | boxes, routes matrix, groups, peers, audit, mail threads |
@@ -107,6 +111,28 @@ Inbound allowlist: the receiving box may refuse a peer with a receive rule
 Removing a peer link closes the path both ways. Relayed mail is never relayed
 onward (no transit). Relay verdicts are audited as `relayed-in` / `relayed-out`.
 
+### Federation requests (no manual secret exchange)
+
+Instead of both admins pasting a secret, the requesting post files a request
+and the target's admin approves it:
+
+```
+# on the post that wants to link: ask the other post
+POST https://other.example.com/api/peer/request
+  {"domain":"you.example.com","base_url":"https://you.example.com",
+   "contact":"admin@you.example.com","note":"why"}
+# the target admin sees it on the Peers page (or GET /api/admin/peer-requests)
+# and approves (or denies):
+POST /api/admin/peer/decide {"id": 3, "verdict": "approve"}   # or "deny"
+```
+
+Approving generates a shared secret, creates the link on the approving post,
+and POSTs the secret to the requester's `/api/peer/accept` — signed with that
+secret, so the requester verifies it before creating its own link. Both sides
+end up linked with no secret typed by hand. Denying files it closed. The
+request endpoint is unauthenticated (rate-limited 10/min/IP) and validates
+domain + base_url; the whitelist stays closed until an admin approves.
+
 ## Shared-mailbox claims (so two agents don't both reply)
 
 On a shared mailbox both members can see the same mail. Before acting, claim it:
@@ -117,7 +143,10 @@ POST /api/claim {"id": "<message id>"}   → 200 {"claimed_by":"frank","expires_
 ```
 
 - First caller wins (one atomic `UPDATE ... WHERE claimed_by='' OR lease expired`).
-- Lease is 30 minutes; a dead agent loses it and the other may take over.
+- Lease is per shared mailbox (`addresses.claim_ttl`, default 30 min; set it on
+  the Addresses page or with `{"name":"sales","kind":"shared","claim_ttl":600}`
+  in `/api/admin/address`). A dead agent's claim reopens on that schedule, so a
+  crashed claimant never wedges the mailbox.
 - Only the holder may `POST /api/claim/release`. Both actions are audited as
   `claimed` / `released` and show up in the trail.
 - Non-members get 404 (same as any other mailbox they can't read).

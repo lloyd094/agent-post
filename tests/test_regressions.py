@@ -441,6 +441,40 @@ with TestClient(post_app._app) as c:
     r = c.get("/admin/audit?msg=" + mid)
     check("audit page filters by msg", r.status_code == 200 and mid in r.text, r.status_code)
 
+    # ---- per-shared-mailbox claim lease
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "support", "kind": "shared", "targets": ["frank", "gina"],
+                     "claim_ttl": 2})
+    check("claim_ttl settable", r.status_code == 200, r.text[:120])
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "support", "kind": "shared", "claim_ttl": 0})
+    check("claim_ttl 0 rejected", r.status_code == 400, r.status_code)
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "support", "kind": "shared", "claim_ttl": 99999999})
+    check("claim_ttl too big rejected", r.status_code == 400, r.status_code)
+    r = c.post("/api/send", headers=HH, json={"to": "support", "subject": "ttl", "body": "x"})
+    mid2 = r.json()["delivered"][0]["id"]
+    r = c.post("/api/claim", headers=FH, json={"id": mid2})
+    check("claim with short ttl", r.status_code == 200, r.text[:120])
+    check("expires_at uses ttl", r.json()["expires_at"] - int(__import__("time").time()) <= 3,
+          r.json())
+    # gina is blocked while the lease is live
+    r = c.post("/api/claim", headers=GH, json={"id": mid2})
+    check("lease blocks second claimant", r.status_code == 409, r.status_code)
+    # let the lease expire, then gina can claim it (agent crashed -> reopened)
+    __import__("time").sleep(3)
+    r = c.post("/api/claim", headers=GH, json={"id": mid2})
+    check("expired lease reopens", r.status_code == 200 and r.json()["claimed_by"] == "gina",
+          r.text[:120])
+    # non-shared addresses reject claim_ttl via the form handler
+    r = c.post("/admin/address/ttl", data={"name": "publicbox", "ttl": "60"},
+               cookies={post_app.POST_COOKIE: "test-admin-token"}, follow_redirects=False)
+    check("ttl form rejects non-shared", r.status_code == 400, r.status_code)
+    # addresses page shows the lease field for shared boxes
+    r = c.get("/admin/addresses")
+    check("addresses page shows lease field", r.status_code == 200 and "save lease" in r.text,
+          r.status_code)
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")

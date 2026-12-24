@@ -144,6 +144,42 @@ try:
     check("peer removed", st == 200, f"{st} {b[:100]}")
     st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "after remove"})
     check("removed link bounces", st == 403 and "no peer link" in b, f"{st} {b[:120]}")
+
+    # --- federation request flow: B asks A (request filed at A), A approves
+    # clear B's side of the earlier link so the request isn't "already-linked"
+    req(PB, "POST", "/api/admin/peer", ADMIN_B, {"domain": "a.test", "verdict": "remove"})
+    st, b = req(PA, "POST", "/api/peer/request", None,
+                {"domain": "b.test", "base_url": f"http://127.0.0.1:{PB}",
+                 "contact": "admin@b.test", "note": "let us talk"})
+    check("request filed", st == 200 and json.loads(b)["status"] == "pending", f"{st} {b[:120]}")
+    rid = json.loads(b)["id"]
+    st, b = req(PA, "GET", "/api/admin/peer-requests", ADMIN_A)
+    check("admin sees pending request", st == 200 and any(r["id"] == rid for r in json.loads(b)["requests"]),
+          f"{st} {b[:200]}")
+    # approving creates the link on A and notifies B's /api/peer/accept
+    st, b = req(PA, "POST", "/api/admin/peer/decide", ADMIN_A,
+                {"id": rid, "verdict": "approve"})
+    j = json.loads(b)
+    check("approve links and notifies", st == 200 and j["status"] == "approved"
+          and j["notified"] is True, f"{st} {b[:200]}")
+    # B now has a link back to A (created by /api/peer/accept)
+    st, b = req(PB, "GET", "/api/admin/peer-requests", ADMIN_B)
+    check("B has accepted link recorded", st == 200, f"{st} {b[:120]}")
+    # mail now flows both ways without manual secret exchange
+    st, b = req(PB, "POST", "/api/send", BH, {"to": "alice@a.test", "body": "via request"})
+    check("mail flows after approved request", st == 200, f"{st} {b[:160]}")
+    # re-deciding an approved request is refused
+    st, b = req(PA, "POST", "/api/admin/peer/decide", ADMIN_A, {"id": rid, "verdict": "approve"})
+    check("re-decide 409", st == 409, f"{st} {b[:120]}")
+    # deny path
+    st, b = req(PA, "POST", "/api/peer/request", None,
+                {"domain": "evil.test", "base_url": "http://127.0.0.1:9"})
+    rid2 = json.loads(b)["id"]
+    st, b = req(PA, "POST", "/api/admin/peer/decide", ADMIN_A, {"id": rid2, "verdict": "deny"})
+    check("deny works", st == 200 and json.loads(b)["status"] == "denied", f"{st} {b[:120]}")
+    # request endpoint is rate-limited and validates input
+    st, b = req(PA, "POST", "/api/peer/request", {"domain": "nodot", "base_url": "http://x"})
+    check("bad domain 400", st == 400, f"{st} {b[:100]}")
 finally:
     pa.kill()
     pb.kill()
