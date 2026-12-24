@@ -674,6 +674,8 @@ with TestClient(post_app._app) as c:
     check("boxes page links to box page", "/admin/box/alpha" in r.text, r.status_code)
 
     # ---- theme: admin picks a palette, pages emit its CSS variables
+    reqs = (pathlib.Path(__file__).resolve().parent.parent / "requirements.txt").read_text()
+    check("requirements includes python-multipart (admin forms)", "python-multipart" in reqs, reqs)
     r = c.get("/admin/setup")
     check("setup has theme picker", 'name="theme"' in r.text and "--accent:#fa5d00;" in r.text, r.status_code)
     r = c.post("/admin/theme", data={"theme": "dark"}, follow_redirects=False)
