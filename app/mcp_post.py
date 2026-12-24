@@ -72,7 +72,14 @@ def _post_send(a: dict) -> str:
 
 def _post_read(a: dict) -> str:
     return api("/api/inbox", {"unseen": a.get("unseen", 1), "wait": a.get("wait", 0),
-                              "limit": a.get("limit", 100), "mailbox": a.get("mailbox") or ""})
+                              "limit": a.get("limit", 100), "mailbox": a.get("mailbox") or "",
+                              "q": a.get("q") or "", "since": a.get("since", 0)})
+
+
+def _post_search(a: dict) -> str:
+    return api("/api/inbox", {"unseen": a.get("unseen", 0), "wait": 0,
+                              "limit": a.get("limit", 100), "mailbox": a.get("mailbox") or "",
+                              "q": a.get("q") or "", "since": a.get("since", 0)})
 
 
 def _post_ack(a: dict) -> str:
@@ -143,9 +150,20 @@ TOOLS = [
      "schema": {"type": "object", "properties": {
          "unseen": {"type": "integer"}, "wait": {"type": "integer", "maximum": 300},
          "limit": {"type": "integer", "maximum": 200},
-         "mailbox": {"type": "string"}},
+         "mailbox": {"type": "string"},
+         "q": {"type": "string"}, "since": {"type": "integer"}},
          "required": []},
      "run": lambda a: _post_read(a)},
+    {"name": "post_search", "description":
+        "Agent Post: search your mailbox (+ shared ones). q = substring over subject/body/sender; "
+        "since = unix timestamp, mail newer than that. Returns acked and unacked (unseen=0). "
+        "Use to find a past message or to skip mail you already saw.",
+     "schema": {"type": "object", "properties": {
+         "q": {"type": "string"}, "since": {"type": "integer"},
+         "limit": {"type": "integer", "maximum": 200}, "mailbox": {"type": "string"},
+         "unseen": {"type": "integer"}},
+         "required": []},
+     "run": lambda a: _post_search(a)},
     {"name": "post_ack", "description": "Agent Post: mark mail handled (ids=[...] or all=true) so it stops "
         "showing as unseen - ack after acting.",
      "schema": {"type": "object", "properties": {

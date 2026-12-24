@@ -646,6 +646,33 @@ with TestClient(post_app._app) as c:
     check("setup page 200", r.status_code == 200 and "Welcome to the post" in r.text,
           r.status_code)
 
+    # ---- agent inbox search + since
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "subject": "needle-word",
+                                              "body": "haystack"})
+    nmid = r.json()["delivered"][0]["id"]
+    r = c.get("/api/inbox?q=needle-word", headers=AH)
+    check("inbox q filters to match", r.status_code == 200
+          and [m["id"] for m in r.json()["messages"]] == [nmid], r.text[:160])
+    r = c.get("/api/inbox?q=zzznotfound", headers=AH)
+    check("inbox q no match empty", r.status_code == 200 and r.json()["count"] == 0,
+          r.text[:120])
+    future = post_app.now() + 60
+    r = c.get(f"/api/inbox?unseen=0&since={future}", headers=AH)
+    check("since in future returns none", r.status_code == 200 and r.json()["count"] == 0,
+          r.text[:120])
+    r = c.get("/api/inbox?unseen=0&since=1", headers=AH)
+    check("since=1 returns mail incl acked", r.status_code == 200 and r.json()["count"] >= 1,
+          r.text[:120])
+
+    # ---- per-box admin page
+    r = c.get("/admin/box/alpha")
+    check("box page 200 with routes + activity", r.status_code == 200
+          and "Routes" in r.text and "Recent activity" in r.text, r.status_code)
+    r = c.get("/admin/box/nosuchbox")
+    check("box page unknown 404", r.status_code == 404, r.status_code)
+    r = c.get("/admin")
+    check("boxes page links to box page", "/admin/box/alpha" in r.text, r.status_code)
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")

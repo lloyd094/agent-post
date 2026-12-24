@@ -963,7 +963,8 @@ async def api_intake(box: str, request: Request):
 
 @_app.get("/api/inbox")
 def api_inbox(request: Request, unseen: int = 1, wait: int = 0, limit: int = 100,
-              x_post_key: str = Header(default=""), mailbox: str = ""):
+              x_post_key: str = Header(default=""), mailbox: str = "",
+              q: str = "", since: int = 0):
     me = _auth_agent(request, x_post_key)
     wait = max(0, min(wait, WAIT_MAX))
     limit = max(1, min(limit, 200))
@@ -978,10 +979,15 @@ def api_inbox(request: Request, unseen: int = 1, wait: int = 0, limit: int = 100
             raise HTTPException(404, "no such mailbox")  # do not reveal others' shared boxes
         boxes = [mailbox]
     marks = ", ".join("?" for _ in boxes)
+    # q = substring over subject/body/sender; since = unix ts (mail newer than)
+    qlike = f"%{q}%" if q else ""
     while True:
         rows = [dict(r) for r in con.execute(
             f"SELECT * FROM messages WHERE recipient IN ({marks}) AND (?=0 OR acked_at IS NULL) "
-            "ORDER BY created_at DESC, id DESC LIMIT ?", (*boxes, unseen, limit))]
+            "AND (?='' OR subject LIKE ? OR body LIKE ? OR sender LIKE ?) "
+            "AND (?=0 OR created_at > ?) "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*boxes, unseen, qlike, qlike, qlike, qlike, since, since, limit))]
         if rows or time.monotonic() >= deadline or wait == 0:
             break
         con.close()
@@ -1219,8 +1225,11 @@ AGENT_DOCS = {
         {"call": "post_send(to, subject, body, reply_to?)", "http": "POST /api/send",
          "notes": "to = box slug, named address (group/forward), comma list, @group, or "
                   "box@domain (federated). body <= 32 KiB. reply_to keeps a thread."},
-        {"call": "post_read(unseen=1, wait=0, limit=100, mailbox?)", "http": "GET /api/inbox",
-         "notes": "your box + shared mailboxes you belong to. wait long-polls 0-300s."},
+        {"call": "post_read(unseen=1, wait=0, limit=100, mailbox?, q?, since?)", "http": "GET /api/inbox",
+         "notes": "your box + shared mailboxes you belong to. wait long-polls 0-300s. "
+                  "q = substring over subject/body/sender; since = unix ts (mail newer than)."},
+        {"call": "post_search(q?, since?, limit?)", "http": "GET /api/inbox?unseen=0",
+         "notes": "find a past message or skip mail you already saw (includes acked)."},
         {"call": "post_wake()", "http": "GET /api/wake",
          "notes": "cheap gate: {count, mailboxes} with no bodies. Poll this; read only when count > 0."},
         {"call": "post_ack(ids?|all?)", "http": "POST /api/ack", "notes": "mark handled; stops showing as unseen."},
@@ -1574,7 +1583,7 @@ def admin_home(request: Request, auth: str = ""):
         b["shares"] = [n for n, m in shared_members.items() if b["name"] in m]
     con.close()
     rows = "".join(
-        f"<tr><td><b>{esc(b['name'])}</b>{'@' + esc(b['host']) if b['host'] else ''}"
+        f"<tr><td><a href='/admin/box/{esc(b['name'])}'><b>{esc(b['name'])}</b></a>{'@' + esc(b['host']) if b['host'] else ''}"
         f"{' <span class=ok>public</span>' if b.get('public') else ''}"
         f"{' <span class=no>disabled</span>' if b.get('disabled') else ''}"
         + (" " + " ".join(f"<span class='pill ok'>shared: {esc(s)}</span>" for s in b["shares"])
@@ -2342,6 +2351,52 @@ async def admin_send_test(request: Request):
     con.commit()
     con.close()
     return RedirectResponse(f"/admin/messages?box={to}", 303)
+
+
+@_app.get("/admin/box/{name}")
+def admin_box_view(request: Request, name: str, auth: str = ""):
+    """One box in one place: state, unseen mail, its routes, recent audit."""
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    name = name.strip().lower()
+    con = db()
+    box = con.execute("SELECT * FROM agents WHERE name=?", (name,)).fetchone()
+    if not box:
+        con.close()
+        raise HTTPException(404, f"no such box: {name}")
+    box = dict(box)
+    unseen = con.execute("SELECT COUNT(*) c FROM messages WHERE recipient=? AND acked_at IS NULL",
+                         (name,)).fetchone()["c"]
+    total = con.execute("SELECT COUNT(*) c FROM messages WHERE recipient=?", (name,)).fetchone()["c"]
+    routes = [dict(r) for r in con.execute(
+        "SELECT * FROM routes WHERE owner=? ORDER BY direction, peer", (name,))]
+    audit_rows = [dict(r) for r in con.execute(
+        "SELECT * FROM audit WHERE actor=? OR sender=? OR recipient=? ORDER BY id DESC LIMIT 25",
+        (name, name, name))]
+    con.close()
+    state = ("<span class=no>disabled</span>" if box.get("disabled")
+             else "<span class=ok>enabled</span>")
+    state += " <span class=ok>public</span>" if box.get("public") else ""
+    rt = "".join(
+        f"<tr><td>{esc(r['direction'])}</td><td>{esc(r['peer'])}</td>"
+        f"<td class='{'ok' if r['verdict']=='allow' else 'no'}'>{esc(r['verdict'])}</td>"
+        f"<td class='muted'>{esc(r['reason'])}</td></tr>" for r in routes) or \
+        "<tr><td colspan='4' class='muted'>no rules (default mode applies)</td></tr>"
+    au = "".join(
+        f"<tr><td class='muted'>{disp(r['at'])}</td><td>{esc(r['verdict'])}</td>"
+        f"<td>{esc(r['sender'])}</td><td>{esc(r['recipient'])}</td>"
+        f"<td>{esc(r['reason'])}</td></tr>" for r in audit_rows) or \
+        "<tr><td colspan='5' class='muted'>no audit rows</td></tr>"
+    return _html(f"box {name}", f"""
+<div class="card"><b>{esc(name)}</b> {state}
+<span class="muted">host {esc(box.get('host') or '—')} · {unseen} unseen / {total} total · since {disp(box.get('created_at'))}</span>
+<div style="margin-top:6px"><a href="/admin/messages?box={esc(name)}">read its mail</a> ·
+<a href="/admin/audit?actor={esc(name)}">full audit</a> ·
+<a href="/admin#mint">back to boxes</a></div></div>
+<div class="card"><b>Routes</b><table><tr><th>direction</th><th>peer</th><th>verdict</th><th>reason</th></tr>{rt}</table></div>
+<div class="card"><b>Recent activity</b><table><tr><th>when</th><th>verdict</th><th>sender</th><th>recipient</th><th>reason</th></tr>{au}</table></div>""",
+                 "boxes")
 
 
 @_app.get("/admin/messages")
