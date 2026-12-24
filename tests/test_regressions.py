@@ -621,6 +621,31 @@ with TestClient(post_app._app) as c:
     check("reports page has manual pause form", r.status_code == 200 and "Pause a sender" in r.text,
           r.status_code)
 
+    # ---- disable boxes
+    r = c.post("/admin/box/disable", data={"name": "bishop", "disabled": "1"},
+               follow_redirects=False)
+    check("disable box 303", r.status_code == 303, r.status_code)
+    BISH2 = {"X-Post-Key": KEYS["bishop"]}
+    r = c.get("/api/wake", headers=BISH2)
+    check("disabled box key refused 401", r.status_code == 401, r.status_code)
+    r = c.post("/api/send", headers=AH, json={"to": "bishop", "body": "x"})
+    check("mail to disabled box bounces", r.status_code == 403, f"{r.status_code} {r.text[:120]}")
+    r = c.get("/admin")
+    check("boxes page shows disabled", r.status_code == 200 and "disabled" in r.text, r.status_code)
+    r = c.post("/admin/box/disable", data={"name": "bishop", "disabled": "0"},
+               follow_redirects=False)
+    check("enable box 303", r.status_code == 303, r.status_code)
+    r = c.get("/api/wake", headers=BISH2)
+    check("re-enabled box key works", r.status_code == 200, r.status_code)
+
+    # ---- agent docs
+    r = c.get("/api/docs")
+    check("docs endpoint 200 + surfaces", r.status_code == 200
+          and "post_send" in r.text and "conventions" in r.text, r.status_code)
+    r = c.get("/admin/setup")
+    check("setup page 200", r.status_code == 200 and "Welcome to the post" in r.text,
+          r.status_code)
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")
