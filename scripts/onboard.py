@@ -2,7 +2,7 @@
 """onboard.py — print a ready-to-paste MCP config for a new agent box.
 
 Usage:
-  python3 scripts/onboard.py --box atlas --base http://post.example.com \
+  python3 scripts/onboard.py --box alice --base http://post.example.com \
       --key-file data/keys.json --env-file ~/.hermes/.env
 
 What it does:
@@ -21,7 +21,7 @@ import sys
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--box", required=True, help="box name (e.g. atlas)")
+    ap.add_argument("--box", required=True, help="box name (e.g. alice)")
     ap.add_argument("--base", required=True, help="post base url (http://post.example.com)")
     ap.add_argument("--key", default="", help="the box key (preferred: read from keys.json)")
     ap.add_argument("--key-file", default="", help="path to the post's keys.json")

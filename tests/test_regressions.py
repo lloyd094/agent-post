@@ -673,6 +673,19 @@ with TestClient(post_app._app) as c:
     r = c.get("/admin")
     check("boxes page links to box page", "/admin/box/alpha" in r.text, r.status_code)
 
+    # ---- theme: admin picks a palette, pages emit its CSS variables
+    r = c.get("/admin/setup")
+    check("setup has theme picker", 'name="theme"' in r.text and "--accent:#fa5d00;" in r.text, r.status_code)
+    r = c.post("/admin/theme", data={"theme": "dark"}, follow_redirects=False)
+    check("theme set dark redirects", r.status_code == 303, r.status_code)
+    r = c.get("/admin")
+    check("dark palette emitted", "--bg:#16181c" in r.text and 'class="dark"' in r.text, r.status_code)
+    r = c.post("/admin/theme", data={"theme": "nope"}, follow_redirects=False)
+    check("unknown theme 400", r.status_code == 400, r.status_code)
+    r = c.post("/admin/theme", data={"theme": "paper"}, follow_redirects=False)
+    r = c.get("/admin")
+    check("back to paper", "--accent:#fa5d00" in r.text and 'class="dark"' not in r.text, r.status_code)
+
     # ---- reply_to must not let a non-participant join a thread
     r = c.post("/api/send", headers=AH, json={"to": "alpha", "subject": "solo", "body": "x"})
     solo_id = r.json()["delivered"][0]["id"]

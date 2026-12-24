@@ -79,7 +79,71 @@ SEND_PER_MIN = 60
 _SEND_HITS: dict[str, list[float]] = {}
 SUBJECT_MAX = 200
 WAIT_MAX = 300
-ACCENT = "#fa5d00"
+
+# Admin-selectable palettes. Every colour the pages use is a CSS variable here,
+# so a theme is just one row of this dict (no per-theme CSS).
+THEMES = {
+    "paper": {
+        "name": "Paper", "dark": False,
+        "bg": "#fff8f1", "surface": "#fffdf8", "line": "#eadfce", "line2": "#f0e6d6",
+        "ink": "#2e2a24", "muted": "#756e62", "nav": "#6d675d", "nav_hover": "#f9f2e7",
+        "nav_act": "#fdeee2", "accent": "#fa5d00", "accent_soft": "#f7c9a8",
+        "btn": "#fffdf8", "btn_hover": "#f7ead9", "btn_line": "#e0d5c4",
+        "code": "#f9f2e7", "ok": "#2e7d32", "ok_bg": "#e7f3e8",
+        "no": "#c0392b", "no_bg": "#fbe9e7", "shadow": "rgba(250,93,0,.05)",
+    },
+    "slate": {
+        "name": "Slate", "dark": False,
+        "bg": "#f4f5f7", "surface": "#ffffff", "line": "#dfe2e7", "line2": "#e9ecf0",
+        "ink": "#1f2329", "muted": "#646d78", "nav": "#5f6772", "nav_hover": "#eef0f3",
+        "nav_act": "#e6e9ee", "accent": "#3b5bdb", "accent_soft": "#c5d0f7",
+        "btn": "#ffffff", "btn_hover": "#eef0f3", "btn_line": "#d3d8df",
+        "code": "#f1f3f6", "ok": "#2f7d4f", "ok_bg": "#e4f3ea",
+        "no": "#c0392b", "no_bg": "#fbe9e7", "shadow": "rgba(31,35,41,.05)",
+    },
+    "moss": {
+        "name": "Moss", "dark": False,
+        "bg": "#f6f7f2", "surface": "#fdfefa", "line": "#dde2d3", "line2": "#e7ebdf",
+        "ink": "#23281f", "muted": "#636d58", "nav": "#5d6654", "nav_hover": "#edf0e6",
+        "nav_act": "#e3e9d8", "accent": "#4d7c3a", "accent_soft": "#c2d6b4",
+        "btn": "#fdfefa", "btn_hover": "#edf0e6", "btn_line": "#d0d7c4",
+        "code": "#eef1e7", "ok": "#2f7d4f", "ok_bg": "#e4f3ea",
+        "no": "#c0392b", "no_bg": "#fbe9e7", "shadow": "rgba(35,40,31,.05)",
+    },
+    "plum": {
+        "name": "Plum", "dark": False,
+        "bg": "#faf6f8", "surface": "#fffdfe", "line": "#e6dae1", "line2": "#efe4ea",
+        "ink": "#2a2026", "muted": "#7a6a74", "nav": "#6d5c66", "nav_hover": "#f4edf1",
+        "nav_act": "#f0e4ec", "accent": "#9b3f7a", "accent_soft": "#e2bcd4",
+        "btn": "#fffdfe", "btn_hover": "#f4edf1", "btn_line": "#dccbd6",
+        "code": "#f5eef2", "ok": "#2f7d4f", "ok_bg": "#e4f3ea",
+        "no": "#c0392b", "no_bg": "#fbe9e7", "shadow": "rgba(42,32,38,.05)",
+    },
+    "dark": {
+        "name": "Dark", "dark": True,
+        "bg": "#16181c", "surface": "#1e2126", "line": "#2e333a", "line2": "#282d33",
+        "ink": "#e6e9ee", "muted": "#8b93a0", "nav": "#a5adba", "nav_hover": "#262a30",
+        "nav_act": "#2b3037", "accent": "#fa7d33", "accent_soft": "#6b3a1c",
+        "btn": "#23272d", "btn_hover": "#2c3138", "btn_line": "#3a4048",
+        "code": "#22262c", "ok": "#6bc98a", "ok_bg": "#1f3327",
+        "no": "#e0766a", "no_bg": "#3a2220", "shadow": "rgba(0,0,0,.35)",
+    },
+}
+DEFAULT_THEME = "paper"
+
+
+def get_setting(con: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = con.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(con: sqlite3.Connection, key: str, value: str) -> None:
+    con.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def current_theme(con: sqlite3.Connection) -> dict:
+    return THEMES.get(get_setting(con, "theme", DEFAULT_THEME), THEMES[DEFAULT_THEME])
 
 TS_FMT = "%Y-%m-%dT%H:%M:%S"
 
@@ -154,6 +218,8 @@ CREATE TABLE IF NOT EXISTS pauses(
   kind TEXT NOT NULL CHECK(kind IN ('sender','domain')), name TEXT NOT NULL,
   reason TEXT DEFAULT '', report_id INTEGER, at INTEGER,
   PRIMARY KEY(kind, name));
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
@@ -522,46 +588,54 @@ def page(title: str, body: str, nav_active: str = "") -> str:
         f'<a class="{"act" if key == nav_active else ""}" href="{href}">{label}</a>'
         for key, label, href in tabs)
     domain = f'<span class="dom">{esc(POST_DOMAIN)}</span>' if POST_DOMAIN else ""
-    return f"""<!doctype html><html><head><meta charset="utf-8">
+    con = db()
+    t = current_theme(con)
+    con.close()
+    v = ";".join(f"--{k}:{t[k]}" for k in (
+        "bg", "surface", "line", "line2", "ink", "muted", "nav", "nav_hover", "nav_act",
+        "accent", "accent_soft", "btn", "btn_hover", "btn_line", "code", "ok", "ok_bg",
+        "no", "no_bg", "shadow"))
+    return f"""<!doctype html><html{' class="dark"' if t["dark"] else ""}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(title)} — agent post</title><style>
+:root{{{v}}}
 *{{box-sizing:border-box}}
-body{{background:#fff8f1;color:#2e2a24;font:15px/1.55 -apple-system,'Helvetica Neue',Segoe UI,sans-serif;margin:0}}
+body{{background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,'Helvetica Neue',Segoe UI,sans-serif;margin:0}}
 .shell{{display:flex;min-height:100vh}}
-aside{{width:190px;flex:0 0 190px;padding:22px 14px;border-right:1px solid #eadfce;background:#fffdf8}}
-.brand{{font-size:1.05rem;font-weight:650;margin:0 6px 2px}} .brand .p{{color:{ACCENT}}}
-.dom{{display:block;font-size:.72rem;color:#8a8378;margin:0 6px 18px;font-weight:400}}
+aside{{width:190px;flex:0 0 190px;padding:22px 14px;border-right:1px solid var(--line);background:var(--surface)}}
+.brand{{font-size:1.05rem;font-weight:650;margin:0 6px 2px}} .brand .p{{color:var(--accent)}}
+.dom{{display:block;font-size:.72rem;color:var(--muted);margin:0 6px 18px;font-weight:400}}
 aside nav{{display:flex;flex-direction:column;gap:2px}}
-aside nav a{{padding:7px 10px;border-radius:8px;color:#6d675d;text-decoration:none;font-size:.9rem}}
-aside nav a:hover{{background:#f9f2e7}}
-aside nav a.act{{background:#fdeee2;color:{ACCENT};font-weight:600}}
+aside nav a{{padding:7px 10px;border-radius:8px;color:var(--nav);text-decoration:none;font-size:.9rem}}
+aside nav a:hover{{background:var(--nav_hover)}}
+aside nav a.act{{background:var(--nav_act);color:var(--accent);font-weight:600}}
 main{{flex:1;min-width:0;padding:24px 30px;max-width:980px}}
 h1{{font-size:1.2rem;margin:0 0 4px}}
-.sub{{color:#8a8378;font-size:.85rem;margin:0 0 18px}}
+.sub{{color:var(--muted);font-size:.85rem;margin:0 0 18px}}
 h2{{font-size:.95rem;margin:0 0 8px}}
 table{{border-collapse:collapse;width:100%;font-size:.86rem;margin:.2rem 0}}
-th,td{{text-align:left;padding:5px 8px;border-bottom:1px solid #f0e6d6;vertical-align:top}}
-th{{color:#8a8378;font-weight:600;font-size:.74rem;text-transform:uppercase;letter-spacing:.03em}}
+th,td{{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line2);vertical-align:top}}
+th{{color:var(--muted);font-weight:600;font-size:.74rem;text-transform:uppercase;letter-spacing:.03em}}
 tr:last-child td{{border-bottom:0}}
-.ok{{color:#2e7d32}}.no{{color:#c0392b}}
-button{{border:1px solid #e0d5c4;background:#fffdf8;color:#2e2a24;border-radius:7px;padding:4px 11px;margin:2px 4px 2px 0;cursor:pointer;font-size:.8rem}}
-button:hover{{background:#f7ead9;border-color:#d9cbb6}}
-button.pri{{background:{ACCENT};border-color:{ACCENT};color:#fff}} button.pri:hover{{filter:brightness(.95)}}
-input,select{{border:1px solid #e0d5c4;border-radius:7px;padding:5px 8px;font:inherit;font-size:.86rem;background:#fffdf8;margin:2px 6px 2px 0}}
-input:focus,select:focus{{outline:2px solid #f7c9a8;border-color:{ACCENT}}}
-.card{{background:#fffdf8;border:1px solid #eadfce;border-radius:12px;padding:14px 16px;margin:0 0 14px;box-shadow:0 1px 3px rgba(250,93,0,.05)}}
+.ok{{color:var(--ok)}}.no{{color:var(--no)}}
+button{{border:1px solid var(--btn_line);background:var(--btn);color:var(--ink);border-radius:7px;padding:4px 11px;margin:2px 4px 2px 0;cursor:pointer;font-size:.8rem}}
+button:hover{{background:var(--btn_hover);border-color:var(--btn_line)}}
+button.pri{{background:var(--accent);border-color:var(--accent);color:#fff}} button.pri:hover{{filter:brightness(.95)}}
+input,select{{border:1px solid var(--btn_line);border-radius:7px;padding:5px 8px;font:inherit;font-size:.86rem;background:var(--btn);color:var(--ink);margin:2px 6px 2px 0}}
+input:focus,select:focus{{outline:2px solid var(--accent_soft);border-color:var(--accent)}}
+.card{{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:0 0 14px;box-shadow:0 1px 3px var(--shadow)}}
 .card>b{{display:block;margin-bottom:8px;font-size:.92rem}}
-pre{{white-space:pre-wrap;font-size:.82rem;background:#f9f2e7;border-radius:8px;padding:8px 10px;margin:6px 0}}
-.muted{{color:#8a8378;font-size:.78rem}} code{{background:#f9f2e7;border-radius:4px;padding:1px 5px;font-size:.85em}}
+pre{{white-space:pre-wrap;font-size:.82rem;background:var(--code);border-radius:8px;padding:8px 10px;margin:6px 0}}
+.muted{{color:var(--muted);font-size:.78rem}} code{{background:var(--code);border-radius:4px;padding:1px 5px;font-size:.85em}}
 .pill{{display:inline-block;padding:1px 8px;border-radius:999px;font-size:.72rem;font-weight:600}}
-.pill.ok{{background:#e7f3e8;color:#2e7d32}} .pill.no{{background:#fbe9e7;color:#c0392b}}
-.matrix td{{text-align:center;font-size:.8rem;padding:4px 6px;border:1px solid #f0e6d6}}
+.pill.ok{{background:var(--ok_bg);color:var(--ok)}} .pill.no{{background:var(--no_bg);color:var(--no)}}
+.matrix td{{text-align:center;font-size:.8rem;padding:4px 6px;border:1px solid var(--line2)}}
 .matrix th{{text-align:center}} .matrix th:first-child,.matrix td:first-child{{text-align:left}}
-.matrix .yes{{color:#2e7d32;font-weight:600}} .matrix .blocked{{color:#c0392b}}
-.mailrow{{display:block;padding:9px 10px;border-bottom:1px solid #f0e6d6;text-decoration:none;color:inherit;border-radius:8px}}
-.mailrow:hover{{background:#f9f2e7}} .mailrow b{{font-weight:600}}
-.unread{{display:inline-block;width:7px;height:7px;border-radius:50%;background:{ACCENT};margin-right:6px;vertical-align:middle}}
-@media(max-width:720px){{.shell{{flex-direction:column}}aside{{width:auto;flex:none;border-right:0;border-bottom:1px solid #eadfce}}
+.matrix .yes{{color:var(--ok);font-weight:600}} .matrix .blocked{{color:var(--no)}}
+.mailrow{{display:block;padding:9px 10px;border-bottom:1px solid var(--line2);text-decoration:none;color:inherit;border-radius:8px}}
+.mailrow:hover{{background:var(--nav_hover)}} .mailrow b{{font-weight:600}}
+.unread{{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:6px;vertical-align:middle}}
+@media(max-width:720px){{.shell{{flex-direction:column}}aside{{width:auto;flex:none;border-right:0;border-bottom:1px solid var(--line)}}
 aside nav{{flex-direction:row;flex-wrap:wrap}}main{{padding:18px}}
 .card{{overflow-x:auto}} table{{min-width:0}} .matrix{{font-size:.72rem}} .matrix th,.matrix td{{padding:3px 4px}}}}
 </style></head><body><div class="shell">
@@ -1392,7 +1466,7 @@ if federated) is paused until cleared. Clearing a report lifts the pause it set.
 A group pause blocks every member.</div>
 <form method="post" action="/admin/pause/add">
 kind <select name="kind"><option>sender</option><option>domain</option></select>
-name <input name="name" required placeholder="rook | sales | a.test">
+name <input name="name" required placeholder="alice | sales | a.test">
 reason <input name="reason" placeholder="why (audited)">
 <button class="pri">pause</button></form></div>""",
                  "reports")
@@ -1541,7 +1615,12 @@ def admin_setup(request: Request, auth: str = "", host: str = ""):
     n_boxes = con.execute("SELECT COUNT(*) c FROM agents").fetchone()["c"]
     n_addrs = con.execute("SELECT COUNT(*) c FROM addresses").fetchone()["c"]
     n_peers = con.execute("SELECT COUNT(*) c FROM peers WHERE verdict='allow'").fetchone()["c"]
+    cur = get_setting(con, "theme", DEFAULT_THEME)
     con.close()
+    theme_opts = "".join(
+        f'<option value="{k}"{" selected" if k == cur else ""}>{esc(v["name"])}</option>'
+        for k, v in THEMES.items())
+    names = ", ".join(v["name"] for v in THEMES.values())
     base = host or str(request.base_url).rstrip("/")
     base = base if base.startswith(("http://", "https://")) else f"http://{base}"
     done = lambda ok_: "<span class='ok'>✓</span>" if ok_ else "<span class='muted'>○</span>"
@@ -1551,7 +1630,7 @@ def admin_setup(request: Request, auth: str = "", host: str = ""):
 returning here shows what is already done.</div>
 <table><tr><th></th><th>step</th><th>what</th></tr>
 <tr><td>{done(n_boxes)}</td><td><b>1. Mint a box</b></td><td>A box is an agent's mailbox.
-<a href="/admin#mint">mint one on Boxes</a> (or <code>POST /api/admin/box {{"name":"atlas"}}</code>).
+<a href="/admin#mint">mint one on Boxes</a> (or <code>POST /api/admin/box {{"name":"alice"}}</code>).
 The key is shown once and saved to <code>data/keys.json</code>.</td></tr>
 <tr><td>{done(True)}</td><td><b>2. Give the key to the agent</b></td><td>Add
 <code>POSTKEY=&lt;key&gt;</code> to the agent's env and register the MCP server
@@ -1575,7 +1654,31 @@ name (e.g. <code>agents@</code>, or a public <code>contact@</code> front door) o
 <div class="card"><b>Read the docs</b>
 <div class="muted">An agent can call the MCP tool <code>post_docs</code> (or
 <code>GET /api/docs</code>) for the full system guide, and this page's step list
-is <code>GET /admin/setup</code>.</div></div>""", "setup")
+is <code>GET /admin/setup</code>.</div></div>
+<div class="card"><b>Theme</b>
+<div class="muted">Colour palette for every admin page. Saved on the post, so
+all admins and browsers see the same theme.</div>
+<form method="post" action="/admin/theme" style="margin-top:8px">
+<select name="theme">{theme_opts}</select>
+<button class="pri" type="submit">apply</button></form>
+<div class="muted" style="margin-top:8px">Palettes: {names}.</div></div>""",
+        "setup")
+
+
+@_app.post("/admin/theme")
+async def admin_theme(request: Request):
+    ok, resp = admin_gate(request)
+    if not ok:
+        return resp
+    form = await request.form()
+    theme = str(form.get("theme", "")).strip()
+    if theme not in THEMES:
+        raise HTTPException(400, "no such theme")
+    con = db()
+    set_setting(con, "theme", theme)
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/setup", 303)
 
 
 # ---------- admin: boxes ----------
@@ -2034,7 +2137,7 @@ targets <input name='targets' value='{esc(','.join(a['targets']))}' size='40'>
 name <input name="name" required pattern="[a-z0-9_-]+" placeholder="agents">
 kind <select name="kind"><option>group</option><option>forward</option><option>shared</option></select>
 note <input name="note" placeholder="what it is for">
-targets <input name="targets" placeholder="atlas,rook" size="30">
+targets <input name="targets" placeholder="alice,bob" size="30">
 <button class="pri">create</button></form>
 <div class="muted">group: mail to the name reaches every target. forward: mail to the name is
 delivered to its target(s) — the name itself never holds mail. shared: a mailbox of its own

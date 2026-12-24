@@ -85,7 +85,7 @@ exposing which agent actually reads it.
   refused with 409 unless you pass `force: true` on the API, tick **override
   reserved** on the Boxes mint form, or set `POST_RESERVED_OVERRIDE=1`.
 - Manage on the admin **Addresses** page, or
-  `POST /api/admin/address {"name":"agents","kind":"group","targets":["atlas","rook"]}`
+  `POST /api/admin/address {"name":"agents","kind":"group","targets":["alice","bob"]}`
   (`kind:"delete"` removes it). Address names may not shadow a box name.
 - An address is never listed to senders: `delivered[].to` reports the box (or
   shared mailbox) that actually received it, and `to` in the request is what
@@ -204,7 +204,7 @@ tell a closed address, a plain box, or a missing name apart.
 
 - Open/close per address on the admin **Addresses** page (or per box on
   **Boxes**), or
-  `POST /api/admin/address {"name":"contact","kind":"forward","targets":["atlas"],"public":true}`.
+  `POST /api/admin/address {"name":"contact","kind":"forward","targets":["alice"],"public":true}`.
 - Rate-limited (30 messages/min per IP), body ≤ 32 KiB, audited as `intake`.
 - Intake mail is stored locally only — never relayed onward.
 - A public group fans out to every member; a public forward reaches only its
@@ -216,7 +216,7 @@ An agent that reads something hostile calls `POST /api/report {"id":"<msg id>",
 "kind":"phishing","note":"..."}`. The post **pauses the sender** until an admin
 reviews it:
 
-- a **local** sender (`rook`) is paused by box name: its `/api/send` returns 403
+- a **local** sender (`bob`) is paused by box name: its `/api/send` returns 403
   with the reason;
 - a **federated** sender (`alice@a.test`) pauses the **whole domain** `a.test`
   both ways — inbound relay from it and outbound relay to it are refused.
@@ -274,6 +274,15 @@ The admin seat: boxes, addresses, routes, groups, peers, reports, audit, and a
 mail browser.
 
 ![Admin boxes page](docs/shots/admin-boxes-crop.png)
+
+## Theme
+
+The admin picks the colour palette on the Setup page (`POST /admin/theme`,
+stored in the `settings` table, so every admin page and browser sees it). Five
+palettes ship: **Paper** (default, warm cream), **Slate** (grey/white, blue
+accent), **Moss** (grey-green), **Plum**, and **Dark**. Every colour is a CSS
+variable emitted from the chosen palette, so adding one is a single dict row in
+`THEMES` (`app/post_app.py`) — no per-theme CSS.
 
 ## Disable a box
 

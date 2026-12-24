@@ -281,13 +281,13 @@ def main() -> None:
 
 
 def _selftest() -> None:
-    """Boot a throwaway post (atlas+rook), then drive two subprocess MCP sessions:
-    atlas sends, rook reads what landed."""
+    """Boot a throwaway post (alice+bob), then drive two subprocess MCP sessions:
+    alice sends, bob reads what landed."""
     tmp = os.environ["DATA"]
     port = int(os.environ.get("POST_PORT", "8897"))
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__))))
     os.environ.setdefault("POST_PORT", str(port))
-    os.environ["RESIDENTS"] = "atlas,rook"
+    os.environ["RESIDENTS"] = "alice,bob"
     import post_app  # noqa: E402
     import uvicorn as _uv  # noqa: E402
     server = _uv.Server(_uv.Config(post_app._app, host="127.0.0.1", port=port, log_level="error"))
@@ -300,7 +300,7 @@ def _selftest() -> None:
         except Exception:
             time.sleep(0.2)
     keys = json.loads((post_app.KEYS_FILE).read_text())
-    assert set(keys) >= {"atlas", "rook"}, keys
+    assert set(keys) >= {"alice", "bob"}, keys
 
     def talk(key: str, messages: list[dict]) -> dict:
         env = dict(os.environ, POST_BASE=f"http://127.0.0.1:{port}", POSTKEY=key)
@@ -309,25 +309,25 @@ def _selftest() -> None:
                            capture_output=True, text=True, env=env, timeout=60)
         return {x["id"]: x for x in (json.loads(l) for l in p.stdout.splitlines() if l.strip())}
 
-    by = talk(keys["atlas"], [
+    by = talk(keys["alice"], [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
          "params": {"name": "post_send",
-                    "arguments": {"to": "rook", "subject": "selftest", "body": "**via mcp** hello"}}},
+                    "arguments": {"to": "bob", "subject": "selftest", "body": "**via mcp** hello"}}},
     ])
     assert by[1]["result"]["serverInfo"]["name"] == "agent-post"
     assert {t["name"] for t in by[2]["result"]["tools"]} == {t["name"] for t in TOOLS}
     assert '"ok": true' in by[3]["result"]["content"][0]["text"].lower() or '"ok":true' in \
         by[3]["result"]["content"][0]["text"].replace(" ", ""), by[3]
 
-    by_rook = talk(keys["rook"], [
+    by_bob = talk(keys["bob"], [
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
          "params": {"name": "post_read", "arguments": {"unseen": 1}}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "post_ack", "arguments": {"all": True}}},
     ])
-    assert "selftest" in by_rook[1]["result"]["content"][0]["text"]
-    assert '"acked"' in by_rook[2]["result"]["content"][0]["text"]
+    assert "selftest" in by_bob[1]["result"]["content"][0]["text"]
+    assert '"acked"' in by_bob[2]["result"]["content"][0]["text"]
     server.should_exit = True
     print("MCP SELFTEST OK")
 
