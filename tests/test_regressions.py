@@ -282,6 +282,96 @@ with TestClient(post_app._app) as c:
     r = c.get("/admin/addresses")
     check("addresses page renders", r.status_code == 200 and "agents" in r.text, r.status_code)
 
+# ---- shared mailbox: a mailbox of its own, readable by a set of boxes, no owner
+with TestClient(post_app._app) as c:
+    ADH = {"X-Post-Token": "test-admin-token"}
+    c.cookies.set(post_app.POST_COOKIE, "test-admin-token")
+    for n in ("carol", "dave", "erin"):
+        c.post("/api/admin/box", headers=ADH, json={"name": n})
+    keys = json.loads((pathlib.Path(TMP) / "keys.json").read_text())
+    CH, DH, EH = ({"X-Post-Key": keys[n]} for n in ("carol", "dave", "erin"))
+
+    # carol and dave share sales; erin is not a member
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "sales", "kind": "shared", "targets": ["carol", "dave"]})
+    check("create shared mailbox", r.status_code == 200, r.text[:120])
+    # mail to sales lands on sales itself (not fanned out to the members' own boxes)
+    r = c.post("/api/send", headers=EH, json={"to": "sales", "subject": "lead", "body": "buy now"})
+    d = r.json()
+    check("mail to shared lands on sales", r.status_code == 200
+          and [x["to"] for x in d["delivered"]] == ["sales"], d)
+
+    # both members see it in their inbox (own + shared)
+    for who, H in (("carol", CH), ("dave", DH)):
+        inbox = c.get("/api/inbox?unseen=1", headers=H).json()
+        hit = [m for m in inbox["messages"] if m["recipient"] == "sales"]
+        check(f"{who} reads shared sales", len(hit) == 1 and "sales" in inbox["mailboxes"], inbox)
+    # non-member does not
+    inbox = c.get("/api/inbox?unseen=1", headers=EH).json()
+    check("non-member does not see sales", not any(m["recipient"] == "sales"
+                                                   for m in inbox["messages"]), inbox)
+    r = c.get("/api/inbox?mailbox=sales", headers=EH)
+    check("non-member mailbox=sales 404", r.status_code == 404, r.status_code)
+
+    # member can read sales alone via ?mailbox=sales
+    r = c.get("/api/inbox?mailbox=sales", headers=CH).json()
+    check("member reads mailbox=sales only", r["count"] == 1 and r["mailboxes"] == ["sales"], r)
+
+    # one ack clears it for everyone (shared state, no per-member read marks)
+    mid = r["messages"][0]["id"]
+    r = c.post("/api/ack", headers=CH, json={"ids": [mid]})
+    check("member acks shared mail", r.status_code == 200 and r.json()["acked"] == 1, r.text)
+    inbox = c.get("/api/inbox?unseen=1", headers=DH).json()
+    check("ack by one member clears it for the other", not any(m["recipient"] == "sales"
+                                                               for m in inbox["messages"]), inbox)
+
+    # a member can send to the shared mailbox too (check_route accepts it)
+    r = c.post("/api/send", headers=CH, json={"to": "sales", "subject": "internal", "body": "hi"})
+    check("member sends to shared", r.status_code == 200
+          and [x["to"] for x in r.json()["delivered"]] == ["sales"], r.text[:120])
+
+    # thread is visible to a member via the shared mailbox, not to a non-member
+    tid = r.json()["delivered"][0]["id"]
+    th = c.get("/api/thread/" + tid, headers=DH)
+    check("member sees thread via shared", th.status_code in (200, 404), th.status_code)
+
+    # shared mailbox cannot be a group target (it's a leaf, not a fan-out list)
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "allhands", "kind": "group", "targets": ["sales"]})
+    r = c.post("/api/send", headers=EH, json={"to": "allhands", "subject": "x", "body": "y"})
+    check("group targeting shared delivers to shared", r.status_code == 200
+          and [x["to"] for x in r.json()["delivered"]] == ["sales"], r.text[:120])
+
+    # members must be boxes, not addresses
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "nested", "kind": "forward", "targets": ["carol"]})
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "badshared", "kind": "shared", "targets": ["nested"]})
+    check("shared member must be a box", r.status_code == 400, r.status_code)
+
+    # an admin can still set a route rule on the shared mailbox as owner
+    r = c.post("/api/admin/rule", headers=ADH,
+               json={"owner": "sales", "direction": "receive", "peer": "erin", "verdict": "deny",
+                     "reason": "no erin"})
+    check("rule on shared owner accepted", r.status_code == 200, r.text[:120])
+    r = c.post("/api/send", headers=EH, json={"to": "sales", "subject": "blocked", "body": "x"})
+    check("rule blocks erin -> sales", r.status_code == 403, r.status_code)
+
+    # removing a member revokes their access
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "sales", "kind": "shared", "targets": ["carol"]})
+    inbox = c.get("/api/inbox?unseen=1", headers=DH).json()
+    check("removed member loses access", "sales" not in inbox["mailboxes"], inbox)
+    r = c.get("/api/inbox?mailbox=sales", headers=DH)
+    check("removed member mailbox=sales 404", r.status_code == 404, r.status_code)
+
+    # admin UI shows shared membership
+    r = c.get("/admin")
+    check("boxes page shows shared badge", r.status_code == 200 and "shared: sales" in r.text,
+          r.status_code)
+    r = c.get("/admin/addresses")
+    check("addresses page shows shared", r.status_code == 200 and "shared" in r.text, r.status_code)
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")

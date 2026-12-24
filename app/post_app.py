@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS peers(
   reason TEXT DEFAULT '', changed_at INTEGER);
 CREATE TABLE IF NOT EXISTS addresses(
   name TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK(kind IN ('group','forward')),
+  kind TEXT NOT NULL CHECK(kind IN ('group','forward','shared')),
   note TEXT DEFAULT '', created_at INTEGER);
 CREATE TABLE IF NOT EXISTS addr_targets(
   address TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(address, target));
@@ -138,6 +138,19 @@ def init_db() -> None:
     acols = {r["name"] for r in con.execute("PRAGMA table_info(addresses)")}
     if "public" not in acols:
         con.execute("ALTER TABLE addresses ADD COLUMN public INTEGER DEFAULT 0")
+    # older DBs carry the 2-kind CHECK; sqlite can't alter a CHECK, so rebuild in place
+    ddl = con.execute("SELECT sql FROM sqlite_master WHERE name='addresses'").fetchone()["sql"] or ""
+    if "shared" not in ddl:
+        con.executescript("""
+        CREATE TABLE addresses_new(
+          name TEXT PRIMARY KEY,
+          kind TEXT NOT NULL CHECK(kind IN ('group','forward','shared')),
+          note TEXT DEFAULT '', created_at INTEGER, public INTEGER DEFAULT 0);
+        INSERT INTO addresses_new(name,kind,note,created_at,public)
+          SELECT name,kind,note,created_at,COALESCE(public,0) FROM addresses;
+        DROP TABLE addresses;
+        ALTER TABLE addresses_new RENAME TO addresses;
+        """)
     # one address cannot shadow a box name (and vice versa) — check at use time
     con.commit()
     con.close()
@@ -231,12 +244,15 @@ def best_rule(owner: str, direction: str, other: str) -> sqlite3.Row | None:
 
 def check_route(sender: str, recipient: str) -> tuple[bool, str]:
     """Both sides: sender's send rule + recipient's receive rule. Deny wins ties."""
-    for who in (sender, recipient):
-        con = db()
-        exists = con.execute("SELECT 1 FROM agents WHERE name=?", (who,)).fetchone()
-        con.close()
-        if not exists:
-            return False, f"no such box: {who}"
+    con = db()
+    sender_ok = con.execute("SELECT 1 FROM agents WHERE name=?", (sender,)).fetchone()
+    rec_ok = (con.execute("SELECT 1 FROM agents WHERE name=?", (recipient,)).fetchone()
+              or shared_mailbox(con, recipient))
+    con.close()
+    if not sender_ok:
+        return False, f"no such box: {sender}"
+    if not rec_ok:
+        return False, f"no such box: {recipient}"
     for owner, direction, other in ((sender, "send", recipient),
                                     (recipient, "receive", sender)):
         r = best_rule(owner, direction, other)
@@ -267,7 +283,7 @@ def _expand_target(target: str) -> list[str]:
 
 # ---------- named addresses (group / forward) ----------
 
-ADDR_KINDS = ("group", "forward")
+ADDR_KINDS = ("group", "forward", "shared")
 ADDR_SLUG = re.compile(r"[a-z0-9_-]{1,40}")
 
 
@@ -276,11 +292,13 @@ def address_by_name(con: sqlite3.Connection, name: str) -> sqlite3.Row | None:
 
 
 def _resolve_recipients(con: sqlite3.Connection, name: str, seen: set | None = None) -> list[str]:
-    """Resolve a recipient name (box or named address) to local boxes, depth-first.
+    """Resolve a recipient name (box or named address) to local mailboxes, depth-first.
 
     group  -> every target is a box or another address; expands transitively.
     forward -> the targets it points at (a single box, or a group, or a chain).
-    Boxes are the leaves; unknown names raise ValueError (never silently drop).
+    shared -> a mailbox itself (mail lands on the name); its members are the
+              boxes that may read/ack it, not a fan-out list.
+    Boxes (and shared mailboxes) are the leaves; unknown names raise ValueError.
     """
     seen = set() if seen is None else seen
     if name in seen:
@@ -291,6 +309,8 @@ def _resolve_recipients(con: sqlite3.Connection, name: str, seen: set | None = N
     addr = address_by_name(con, name)
     if not addr:
         raise ValueError(f"no such box or address: {name}")
+    if addr["kind"] == "shared":
+        return [name]
     targets = [r["target"] for r in con.execute(
         "SELECT target FROM addr_targets WHERE address=? ORDER BY target", (name,))]
     if not targets:
@@ -300,6 +320,21 @@ def _resolve_recipients(con: sqlite3.Connection, name: str, seen: set | None = N
         for b in _resolve_recipients(con, t, set(seen)):
             if b not in out:
                 out.append(b)
+    return out
+
+
+def shared_mailbox(con: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    """The shared-mailbox row for this name, or None."""
+    row = address_by_name(con, name)
+    return row if row and row["kind"] == "shared" else None
+
+
+def mailboxes_for(con: sqlite3.Connection, me: str) -> list[str]:
+    """Every mailbox this box may read: its own box + shared mailboxes it belongs to."""
+    out = [me]
+    for r in con.execute("SELECT address FROM addr_targets WHERE target=? ORDER BY address", (me,)):
+        if shared_mailbox(con, r["address"]):
+            out.append(r["address"])
     return out
 
 
@@ -718,24 +753,32 @@ async def api_intake(box: str, request: Request):
 
 @_app.get("/api/inbox")
 def api_inbox(request: Request, unseen: int = 1, wait: int = 0, limit: int = 100,
-              x_post_key: str = Header(default="")):
+              x_post_key: str = Header(default=""), mailbox: str = ""):
     me = _auth_agent(request, x_post_key)
     wait = max(0, min(wait, WAIT_MAX))
     limit = max(1, min(limit, 200))
     unseen = 1 if unseen else 0
     deadline = time.monotonic() + wait
     con = db()
+    boxes = mailboxes_for(con, me)
+    if mailbox:
+        mailbox = mailbox.strip().lower()
+        if mailbox not in boxes:
+            con.close()
+            raise HTTPException(404, "no such mailbox")  # do not reveal others' shared boxes
+        boxes = [mailbox]
+    marks = ", ".join("?" for _ in boxes)
     while True:
         rows = [dict(r) for r in con.execute(
-            "SELECT * FROM messages WHERE recipient=? AND (?=0 OR acked_at IS NULL) "
-            "ORDER BY created_at DESC, id DESC LIMIT ?", (me, unseen, limit))]
+            f"SELECT * FROM messages WHERE recipient IN ({marks}) AND (?=0 OR acked_at IS NULL) "
+            "ORDER BY created_at DESC, id DESC LIMIT ?", (*boxes, unseen, limit))]
         if rows or time.monotonic() >= deadline or wait == 0:
             break
         con.close()
         time.sleep(0.5)  # ponytail: 0.5s poll inside long-poll; house scale fine
         con = db()
     con.close()
-    return {"count": len(rows), "messages": rows}
+    return {"count": len(rows), "messages": rows, "mailboxes": boxes}
 
 
 @_app.post("/api/ack")
@@ -743,27 +786,30 @@ async def api_ack(request: Request, x_post_key: str = Header(default="")):
     me = _auth_agent(request, x_post_key)
     data = await _json_object(request)
     con = db()
+    boxes = mailboxes_for(con, me)
+    marks = ", ".join("?" for _ in boxes)
     if data.get("all") is True:
-        cur = con.execute("UPDATE messages SET acked_at=? WHERE recipient=? AND acked_at IS NULL",
-                          (now(), me))
+        cur = con.execute(f"UPDATE messages SET acked_at=? WHERE recipient IN ({marks}) "
+                          "AND acked_at IS NULL", (now(), *boxes))
     else:
         ids = data.get("ids")
         if ids is not None and not isinstance(ids, list):
             con.close()
             raise HTTPException(400, "ids must be a list of message ids")
         ids = [str(i) for i in (ids or [])]
-        cur = _acked(con, me, ids, now()) if ids else None
+        cur = _acked(con, boxes, ids, now()) if ids else None
     n = cur.rowcount if cur is not None else 0
     con.commit()
     con.close()
     return {"ok": True, "acked": n}
 
 
-def _acked(con: sqlite3.Connection, me: str, ids: list, t: int):
+def _acked(con: sqlite3.Connection, boxes: list, ids: list, t: int):
     marks = ", ".join("?" for _ in ids)
+    owners = ", ".join("?" for _ in boxes)
     return con.execute(
-        f"UPDATE messages SET acked_at=? WHERE recipient=? AND acked_at IS NULL AND id IN ({marks})",
-        (t, me, *ids))
+        f"UPDATE messages SET acked_at=? WHERE recipient IN ({owners}) AND acked_at IS NULL "
+        f"AND id IN ({marks})", (t, *boxes, *ids))
 
 
 @_app.get("/api/sent")
@@ -790,10 +836,11 @@ def api_thread(thread_id: str, x_post_key: str = Header(default="")):
     con = db()
     rows = [dict(r) for r in con.execute(
         "SELECT * FROM messages WHERE thread_id=? ORDER BY created_at, id", (thread_id,))]
+    boxes = set(mailboxes_for(con, me))
     con.close()
     if not rows:
         raise HTTPException(404, "no such thread")
-    if not any(m["sender"] == me or m["recipient"] == me for m in rows):
+    if not any(m["sender"] == me or m["recipient"] in boxes for m in rows):
         raise HTTPException(404, "no such thread")  # do not leak other agents' threads
     return {"thread_id": thread_id, "count": len(rows), "messages": rows}
 
@@ -865,13 +912,21 @@ def admin_home(request: Request, auth: str = ""):
 
     con = db()
     boxes = [dict(r) for r in con.execute("SELECT * FROM agents ORDER BY name")]
+    shared_members: dict[str, list[str]] = {}
+    for r in con.execute("SELECT a.name, t.target FROM addresses a JOIN addr_targets t "
+                         "ON t.address=a.name WHERE a.kind='shared' ORDER BY a.name, t.target"):
+        shared_members.setdefault(r["name"], []).append(r["target"])
     for b in boxes:
         b["unseen"] = con.execute("SELECT COUNT(*) c FROM messages WHERE recipient=? AND acked_at IS NULL",
                                   (b["name"],)).fetchone()["c"]
+        b["shares"] = [n for n, m in shared_members.items() if b["name"] in m]
     con.close()
     rows = "".join(
         f"<tr><td><b>{esc(b['name'])}</b>{'@' + esc(b['host']) if b['host'] else ''}"
-        f"{' <span class=ok>public</span>' if b.get('public') else ''}</td>"
+        f"{' <span class=ok>public</span>' if b.get('public') else ''}"
+        + (" " + " ".join(f"<span class='pill ok'>shared: {esc(s)}</span>" for s in b["shares"])
+           if b["shares"] else "")
+        + "</td>"
         f"<td>{b['unseen']}</td><td class='muted'>{disp(b['created_at'])}</td>"
         f"<td><form method='post' action='/admin/box/public' style='display:inline'>"
         f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
@@ -955,9 +1010,13 @@ def admin_routes(request: Request, auth: str = ""):
         return resp if resp is not None else ok
     con = db()
     boxes = [r["name"] for r in con.execute("SELECT name FROM agents ORDER BY name")]
+    shared = [r["name"] for r in con.execute(
+        "SELECT name FROM addresses WHERE kind='shared' ORDER BY name")]
     rules = [dict(r) for r in con.execute("SELECT * FROM routes ORDER BY owner, direction, peer, id")]
     addrs = _address_rows(con)
     con.close()
+    # the matrix covers every mailbox that can send/receive: boxes + shared mailboxes
+    nodes = boxes + shared
     addr_html = ""
     if addrs:
         arows = "".join(
@@ -970,11 +1029,11 @@ def admin_routes(request: Request, auth: str = ""):
                      f"</span><table><tr><th>address</th><th>kind</th><th>targets</th><th>front door</th>"
                      f"<th>note</th></tr>{arows}</table></div>")
     # effective matrix: cell = send(A→B) and receive(A←B)
-    head = "<tr><th></th>" + "".join(f"<th>{esc(b)}</th>" for b in boxes) + "</tr>"
+    head = "<tr><th></th>" + "".join(f"<th>{esc(b)}</th>" for b in nodes) + "</tr>"
     cells = []
-    for a in boxes:
+    for a in nodes:
         row = f"<tr><th>{esc(a)}</th>"
-        for b_ in boxes:
+        for b_ in nodes:
             if a == b_:
                 row += "<td class='muted'>–</td>"
                 continue
@@ -1015,7 +1074,8 @@ def _validate_rule(con: sqlite3.Connection, owner: str, peer: str,
         raise HTTPException(400, "bad direction/verdict")
     if not owner or not peer:
         raise HTTPException(400, "owner and peer required")
-    if not con.execute("SELECT 1 FROM agents WHERE name=?", (owner,)).fetchone():
+    if not con.execute("SELECT 1 FROM agents WHERE name=?", (owner,)).fetchone() \
+            and not shared_mailbox(con, owner):
         raise HTTPException(400, f"no such box: {owner}")
     if peer == "*":
         return
@@ -1026,7 +1086,8 @@ def _validate_rule(con: sqlite3.Connection, owner: str, peer: str,
     if peer.startswith("@"):
         if not con.execute("SELECT 1 FROM groups_ WHERE name=?", (peer[1:],)).fetchone():
             raise HTTPException(400, f"no such group: {peer}")
-    elif not con.execute("SELECT 1 FROM agents WHERE name=?", (peer,)).fetchone():
+    elif not con.execute("SELECT 1 FROM agents WHERE name=?", (peer,)).fetchone() \
+            and not shared_mailbox(con, peer):
         raise HTTPException(400, f"no such box: {peer}")
 
 
@@ -1158,13 +1219,18 @@ def _validate_address(con: sqlite3.Connection, name: str, kind: str) -> None:
     if not ADDR_SLUG.fullmatch(name):
         raise HTTPException(400, "address name must be a slug (a-z0-9_-)")
     if kind not in ADDR_KINDS:
-        raise HTTPException(400, "kind must be group or forward")
+        raise HTTPException(400, "kind must be group, forward or shared")
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         raise HTTPException(409, f"{name} is already a box")
 
 
 def _set_targets(con: sqlite3.Connection, address: str, targets: list[str]) -> None:
-    """Replace an address's target set; validate every target exists (box or address)."""
+    """Replace an address's target set; validate every target exists (box or address).
+
+    For a shared mailbox, targets are its members: boxes only (a shared mailbox
+    has no owner and no fan-out, so another address as a member is nonsense).
+    """
+    kind = (address_by_name(con, address) or {"kind": "group"})["kind"]
     con.execute("DELETE FROM addr_targets WHERE address=?", (address,))
     for t in targets:
         t = t.strip().lower()
@@ -1172,8 +1238,11 @@ def _set_targets(con: sqlite3.Connection, address: str, targets: list[str]) -> N
             continue
         if t == address:
             raise HTTPException(400, "an address cannot target itself")
-        if not con.execute("SELECT 1 FROM agents WHERE name=?", (t,)).fetchone() \
-                and not address_by_name(con, t):
+        is_box = con.execute("SELECT 1 FROM agents WHERE name=?", (t,)).fetchone()
+        is_addr = address_by_name(con, t)
+        if kind == "shared" and not is_box:
+            raise HTTPException(400, f"shared mailbox members must be boxes: {t}")
+        if not is_box and not is_addr:
             raise HTTPException(400, f"no such box or address: {t}")
         con.execute("INSERT OR IGNORE INTO addr_targets(address,target) VALUES(?,?)", (address, t))
 
@@ -1215,13 +1284,15 @@ targets <input name='targets' value='{esc(','.join(a['targets']))}' size='40'>
     return _html("Addresses", out + """<div class="card"><b>New address</b>
 <form method="post" action="/admin/address/new">
 name <input name="name" required pattern="[a-z0-9_-]+" placeholder="agents">
-kind <select name="kind"><option>group</option><option>forward</option></select>
+kind <select name="kind"><option>group</option><option>forward</option><option>shared</option></select>
 note <input name="note" placeholder="what it is for">
 targets <input name="targets" placeholder="atlas,rook" size="30">
 <button class="pri">create</button></form>
 <div class="muted">group: mail to the name reaches every target. forward: mail to the name is
-delivered to its target(s) — the name itself never holds mail. Targets may be boxes or other
-addresses. Public is opt-in: a non-public address answers 404 at the front door.</div></div>""",
+delivered to its target(s) — the name itself never holds mail. shared: a mailbox of its own
+that the listed agents may read and ack together (no owner; members are boxes only).
+Targets may be boxes or other addresses (groups/forwards). Public is opt-in: a non-public
+address answers 404 at the front door.</div></div>""",
                  "addresses")
 
 

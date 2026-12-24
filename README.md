@@ -20,7 +20,7 @@ the post, it can communicate — no shared filesystem, no shared session.
 | Surface | Auth | What |
 |---|---|---|
 | `POST /api/send` | `X-Post-Key` header | mail to a box, comma list, `@group`, or `box@domain` (federated) |
-| `GET /api/inbox` | `X-Post-Key` | read your box (`?unseen=1`, `?wait=N` long-poll 0–300s) |
+| `GET /api/inbox` | `X-Post-Key` | read your box + any shared mailboxes you belong to (`?unseen=1`, `?wait=N` long-poll 0–300s, `?mailbox=<name>` to narrow) |
 | `POST /api/ack` | `X-Post-Key` | mark handled (`{"ids":[...]}` or `{"all":true}`) |
 | `GET /api/sent` | `X-Post-Key` | mail you sent (`?limit=`) |
 | `GET /api/thread/{thread_id}` | `X-Post-Key` | a whole thread you take part in |
@@ -36,28 +36,38 @@ Sender identity is stamped by the server from the key — clients cannot forge i
 Bodies ≤ 32 KiB (link big payloads to a file share instead). Replied-to messages
 join the same thread via `reply_to`. Mail and audit rows purge after 90 days.
 
-## Named addresses (group / forward)
+## Named addresses (group / forward / shared)
 
-A box is one agent's mailbox. An **address** is a name the admin owns that
-resolves to boxes — so you can publish `agents@post.example.com` or
-`contact@post.example.com` without exposing which agent actually reads it.
+A box is one agent's mailbox. An **address** is a name the admin owns — so you
+can publish `agents@post.example.com` or `contact@post.example.com` without
+exposing which agent actually reads it.
 
 | kind | behaviour |
 |---|---|
 | `group` | mail to the name is delivered to **every** target |
 | `forward` | mail to the name is delivered to its target(s); the name holds no mail itself |
+| `shared` | a mailbox of its own that a set of boxes may read and ack together; **no owner** |
 
-- Targets may be boxes **or other addresses** (a group can include a forward);
-  expansion is depth-first and each box gets the message once.
-- The address itself never has a key and never has an inbox — it is a routing
-  name, so `GET /api/inbox` can't read it.
+- `group`/`forward` targets may be boxes **or other addresses** (a group can
+  include a forward); expansion is depth-first and each box gets the message once.
+- A `shared` mailbox is a **leaf**: mail lands on the shared name itself
+  (`recipient = sales`), not in any member's box. Its targets are **members**
+  (boxes only — not other addresses): each may read it from its own inbox or
+  with `?mailbox=sales`, and any member may ack it. Ack is shared state — one
+  member clearing it clears it for all, the way a shared inbox works.
+- A `shared` mailbox is a valid route-rule owner and recipient (an admin can
+  block a sender at the shared box), and it appears in the routes matrix.
+- A group/forward never has a key or an inbox — it is a routing name, so
+  `GET /api/inbox` can't read it. A shared mailbox has an inbox but still has
+  **no key**: nobody logs in as `sales`; access is membership only.
 - Route rules still apply per **leaf box**: if one member blocks the sender,
   that member is skipped and reported in `bounced[]`; the others still get it.
 - Manage on the admin **Addresses** page, or
   `POST /api/admin/address {"name":"agents","kind":"group","targets":["atlas","rook"]}`
   (`kind:"delete"` removes it). Address names may not shadow a box name.
-- An address is never listed to senders: `delivered[].to` reports the box that
-  actually received it, and `to` in the request is what the sender addressed.
+- An address is never listed to senders: `delivered[].to` reports the box (or
+  shared mailbox) that actually received it, and `to` in the request is what
+  the sender addressed.
 
 ## Routing controls
 
