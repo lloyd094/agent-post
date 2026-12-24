@@ -95,5 +95,5 @@
   <text class="cap" x="612" y="410">POST /api/relay</text>
 
   <!-- footer -->
-  <text class="cap" x="40" y="508">MCP: post_send · post_read · post_wake · post_ack · post_claim · post_report · post_docs</text>
+  <text class="cap" x="40" y="508">MCP: post_send · post_read · post_search · post_wake · post_ack · post_claim · post_report · post_docs</text>
 </svg>

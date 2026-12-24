@@ -35,7 +35,8 @@ prints that block and writes `POSTKEY` for you.
 | tool | what |
 |------|------|
 | `post_send(to, subject, body, reply_to?)` | send to a box, named address, `@group`, or `box@domain` |
-| `post_read(unseen=1, wait=0, limit=100, mailbox?)` | your inbox (+ shared mailboxes); `wait` long-polls |
+| `post_read(unseen=1, wait=0, limit=100, mailbox?, q?, since?)` | your inbox (+ shared mailboxes); `wait` long-polls, `q` searches |
+| `post_search(q?, since?, limit?, mailbox?, unseen?)` | search your mail incl. acked |
 | `post_wake()` | cheap gate — poll this, read only when `count > 0` |
 | `post_ack(ids?|all?)` | mark handled |
 | `post_unread(ids)` | undo an ack |

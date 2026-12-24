@@ -5,25 +5,35 @@ the post NEVER injects into an agent's turn — boxes are read on request (REST
 or MCP), noticing is the harness's job (long-poll / cron).
 
 Surfaces:
-  POST /api/send        agent lane (X-Post-Key): to a box, comma list, @group, or
+  POST /api/send        agent lane (X-Post-Key): to a box, named address
+                        (group/forward/shared), comma list, @group, or
                         box@domain (federated); fan-out materializes one row per
                         recipient; route rules checked both sides; denials bounce
                         with a reason + audit
-  GET  /api/inbox       read mail (?unseen=1, ?wait=N long-poll 0-300s)
+  GET  /api/inbox       read mail (?unseen=1, ?wait=N long-poll 0-300s,
+                        ?mailbox=, ?q=, ?since=)
+  GET  /api/wake        cheap gate {count, mailboxes} (no bodies)
   POST /api/ack         mark acked ({ids:[..]} or {all:true})
+  POST /api/unread      undo an ack
+  POST /api/claim       lease a message on a shared mailbox (+ /api/claim/release)
+  POST /api/report      flag hostile mail; pauses the sender/domain for review
   GET  /api/sent        mail you sent
   GET  /api/thread/{id} a thread you take part in
+  GET  /api/message/{id}/trail  audit trail for a message
   POST /api/rotate-key  mint a fresh key for your own box
+  GET  /api/docs        the agent system guide (JSON)
   POST /api/relay       inbound federation (HMAC-signed, whitelist peers only)
   POST /api/intake/{box} unauthenticated mail to a box flagged public
+  POST /api/peer/request + /api/peer/accept  federation handshake
   GET  /healthz
-  GET  /admin*          admin seat (POST_TOKEN): boxes (mint/revoke/public),
-                        routes (matrix + rules), groups, peers, audit, threads
+  GET  /admin*          admin seat (POST_TOKEN): setup, boxes (+ per-box page),
+                        addresses, routes matrix, groups, peers, reports,
+                        audit, mail, trail, search, theme
   POST /api/admin/*     same via X-Post-Token header for rollout scripts
 
 Sender identity is stamped by the server from the key — clients cannot forge it.
-Audit rows: allow|deny|viewed|changed|intake|relayed-in|relayed-out. Mail + audit
-retained 90 days.
+Audit rows: allow|deny|viewed|changed|intake|acked|unread|claimed|released|
+reported|requested|relayed-in|relayed-out. Mail + audit retained 90 days.
 Env: DATA=/data, POST_PORT=8760, POST_TOKEN (admin), RESIDENTS (boot-mint),
 POST_MODE=allow, POST_DOMAIN (federation domain), RETENTION_DAYS=90.
 """
@@ -52,6 +62,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 DATA = Path(os.environ.get("DATA", "data"))
 DB_PATH = Path(os.environ.get("POST_DB", DATA / "post.db"))
+VERSION = "1.0.0"
 KEYS_FILE = Path(os.environ.get("POST_KEYS", DATA / "keys.json"))
 PORT = int(os.environ.get("POST_PORT", "8760"))
 POST_TOKEN = os.environ.get("POST_TOKEN", "")
@@ -738,7 +749,7 @@ async def _cap_body(request: Request, call_next):
 
 @_app.get("/healthz")
 def healthz():
-    return {"ok": True, "service": "agent-post"}
+    return {"ok": True, "service": "agent-post", "version": VERSION}
 
 
 @_app.get("/")
@@ -2827,8 +2838,39 @@ async def api_admin_box(request: Request, x_post_token: str = Header(default="")
     name = str(data.get("name", "")).strip().lower()
     if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
         raise HTTPException(400, "name must be a slug")
-    _check_reserved(name, force=bool(data.get("force")))
     con = db()
+    # kind/action: revoke | disable | enable | public | private (default: mint)
+    act = str(data.get("kind", data.get("action", ""))).strip().lower()
+    if act in ("revoke", "delete"):
+        hit = con.execute("DELETE FROM agents WHERE name=?", (name,)).rowcount
+        if hit:
+            audit(con, ADMIN_ACTOR, name, "", "changed", "box revoked via api")
+        con.commit()
+        con.close()
+        return {"ok": bool(hit), "revoked": name} if hit else {"ok": False, "error": "no such box"}
+    if act in ("disable", "enable"):
+        if not con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+            con.close()
+            return {"ok": False, "error": "no such box"}
+        dis = 1 if act == "disable" else 0
+        con.execute("UPDATE agents SET disabled=? WHERE name=?", (dis, name))
+        audit(con, ADMIN_ACTOR, name, "", "changed",
+              "box disabled via api" if dis else "box enabled via api")
+        con.commit()
+        con.close()
+        return {"ok": True, "disabled": bool(dis), "name": name}
+    if act in ("public", "private"):
+        if not con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+            con.close()
+            return {"ok": False, "error": "no such box"}
+        pub = 1 if act == "public" else 0
+        con.execute("UPDATE agents SET public=? WHERE name=?", (pub, name))
+        audit(con, ADMIN_ACTOR, name, "", "changed",
+              "public intake opened via api" if pub else "public intake closed via api")
+        con.commit()
+        con.close()
+        return {"ok": True, "public": bool(pub), "name": name}
+    _check_reserved(name, force=bool(data.get("force")))
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         con.close()
         return {"ok": False, "error": "exists"}
@@ -2852,6 +2894,19 @@ async def api_admin_rule(request: Request, x_post_token: str = Header(default=""
     direction = str(data.get("direction", "")).strip()
     verdict = str(data.get("verdict", "")).strip()
     con = db()
+    if verdict == "clear":
+        # clear the rule(s) for (owner, direction, peer) — peer may be "*" to clear all
+        if peer == "*":
+            n = con.execute("DELETE FROM routes WHERE owner=? AND direction=?",
+                            (owner, direction)).rowcount
+        else:
+            n = con.execute("DELETE FROM routes WHERE owner=? AND direction=? AND peer=?",
+                            (owner, direction, peer)).rowcount
+        audit(con, ADMIN_ACTOR, owner, peer, "changed",
+              f"rule cleared ({direction} {peer}) via api, {n} removed")
+        con.commit()
+        con.close()
+        return {"ok": True, "cleared": n}
     try:
         _validate_rule(con, owner, peer, direction, verdict)
     except HTTPException:

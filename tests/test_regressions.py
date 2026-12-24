@@ -713,6 +713,26 @@ with TestClient(post_app._app) as c:
     check("global search no-match", "nothing matches" in r.text, r.status_code)
     check("sidebar search box on every page", 'action="/admin/search"' in c.get("/admin").text, "")
 
+    # ---- admin API: box actions (revoke/disable/public) + rule clear
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "tmpbox"})
+    check("api mint box", r.json().get("ok") is True and r.json().get("key"), r.text[:120])
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "tmpbox", "kind": "disable"})
+    check("api disable box", r.json().get("disabled") is True, r.text[:120])
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "tmpbox", "kind": "enable"})
+    check("api enable box", r.json().get("disabled") is False, r.text[:120])
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "tmpbox", "kind": "public"})
+    check("api public box", r.json().get("public") is True, r.text[:120])
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "tmpbox", "kind": "revoke"})
+    check("api revoke box", r.json().get("ok") is True and r.json().get("revoked") == "tmpbox", r.text[:120])
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "tmpbox", "kind": "revoke"})
+    check("api revoke missing box", r.json().get("ok") is False, r.text[:120])
+    r = c.post("/api/admin/rule", headers=ADH, json={"owner": "alpha", "direction": "send", "peer": "beta", "verdict": "deny"})
+    check("api set rule", r.json().get("ok") is True, r.text[:120])
+    r = c.post("/api/admin/rule", headers=ADH, json={"owner": "alpha", "direction": "send", "peer": "beta", "verdict": "clear"})
+    check("api clear rule", r.json().get("cleared") == 1, r.text[:120])
+    r = c.post("/api/admin/rule", headers=ADH, json={"owner": "alpha", "direction": "send", "peer": "beta", "verdict": "bogus"})
+    check("api bogus verdict refused", r.status_code == 400, r.status_code)
+
     # ---- reply_to must not let a non-participant join a thread
     r = c.post("/api/send", headers=AH, json={"to": "alpha", "subject": "solo", "body": "x"})
     solo_id = r.json()["delivered"][0]["id"]
