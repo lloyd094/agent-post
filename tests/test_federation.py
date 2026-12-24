@@ -223,6 +223,14 @@ try:
     st, b = req(PB, "POST", "/api/relay", {"X-Post-Signature": sig}, raw=stale)
     check("stale relay envelope refused", st == 403 and "stale" in b, f"{st} {b[:120]}")
 
+    # --- replay: the same signed envelope accepted once, then 409
+    fresh = json.dumps({"from": "alice@a.test", "to": "bob", "body": "once",
+                        "ts": int(time.time())}, sort_keys=True).encode()
+    sigf = _hm.new(b_secret.encode(), fresh, _h.sha256).hexdigest()
+    st, b = req(PB, "POST", "/api/relay", {"X-Post-Signature": sigf}, raw=fresh)
+    st2, b2 = req(PB, "POST", "/api/relay", {"X-Post-Signature": sigf}, raw=fresh)
+    check("replayed relay envelope refused 409", st == 200 and st2 == 409, f"{st} {st2} {b2[:120]}")
+
     # --- report a federated message -> the whole sending domain is paused
     st, b = req(PB, "GET", "/api/inbox?unseen=1", BH)
     msgs = json.loads(b)["messages"]

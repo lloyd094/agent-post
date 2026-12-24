@@ -71,6 +71,8 @@ BODY_MAX = 32 * 1024
 REQUEST_MAX = 128 * 1024
 # Relay replay window: an envelope's signed `ts` must be within this many seconds.
 RELAY_SKEW = 300
+# ponytail: in-process replay set (peer, sig) -> ts; resets on restart, house scale
+_RELAY_SEEN: dict[tuple[str, str], int] = {}
 # Per-sender send rate limit (messages per minute). ponytail: in-process token
 # bucket, resets on restart; fine for one post, move to a table if abused.
 SEND_PER_MIN = 60
@@ -820,6 +822,18 @@ async def api_relay(request: Request, x_post_signature: str = Header(default="")
         con.commit()
         con.close()
         raise HTTPException(403, "bad signature")
+    # replay: the same signed envelope is accepted once (within the skew window)
+    t_now = now()
+    for k, at in list(_RELAY_SEEN.items()):
+        if t_now - at > RELAY_SKEW:
+            _RELAY_SEEN.pop(k, None)
+    sig_key = (sender_domain, x_post_signature)
+    if sig_key in _RELAY_SEEN:
+        audit(con, "relay", frm, to_box, "deny", "replayed envelope")
+        con.commit()
+        con.close()
+        raise HTTPException(409, "replayed envelope")
+    _RELAY_SEEN[sig_key] = t_now
     # replay window: the envelope carries a signed timestamp; reject stale/absent
     ts_raw = data.get("ts")
     if ts_raw is not None:
@@ -1974,6 +1988,8 @@ def _set_targets(con: sqlite3.Connection, address: str, targets: list[str]) -> N
             raise HTTPException(400, f"shared mailbox members must be boxes: {t}")
         if not is_box and not is_addr:
             raise HTTPException(400, f"no such box or address: {t}")
+        if is_box and _box_disabled(con, t):
+            raise HTTPException(400, f"{t} is disabled")
         con.execute("INSERT OR IGNORE INTO addr_targets(address,target) VALUES(?,?)", (address, t))
 
 
@@ -2670,7 +2686,7 @@ def _decide_peer_request(con: sqlite3.Connection, rid: int, verdict: str,
     except Exception as e:  # peer down: link is live here; they can retry / accept manually
         notified, detail = False, f"notify failed: {e}"
     return {"ok": True, "id": rid, "status": "approved", "notified": notified,
-            "detail": detail, "secret": secret}
+            "detail": detail}
 
 
 @_app.post("/api/admin/peer/decide")

@@ -196,10 +196,7 @@ try:
     check("send to disabled box bounces", st in (403, 404), f"{st} {b[:120]}")
     st, b = req(PA, "POST", "/api/admin/address", AA,
                 {"name": "todead", "kind": "forward", "targets": ["deadbox"]})
-    check("forward to disabled box accepted at create (or refused)", st in (200, 400, 409), f"{st} {b[:100]}")
-    if st == 200:
-        st2, b2 = req(PA, "POST", "/api/send", AH, {"to": "todead", "body": "x"})
-        check("send through forward to disabled box bounces", st2 in (403, 404), f"{st2} {b2[:120]}")
+    check("forward to disabled box refused at create", st == 400, f"{st} {b[:100]}")
 
     # ===== 12. peer request spoofing: file a request claiming to be a linked domain
     st, b = req(PA, "POST", "/api/peer/request", {},

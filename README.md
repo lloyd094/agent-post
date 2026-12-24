@@ -294,7 +294,11 @@ skill into an agent's skills dir; the post never wakes an agent, the cron does.
 - **Relay replay window**: envelopes carry a signed `ts`; a peer rejects a
   timestamp more than `RELAY_SKEW` (300 s) from its clock. An envelope without
   `ts` is still accepted (older peers), so the window is enforced once both
-  sides send it.
+  sides send it. The same signed envelope is also accepted only once — a
+  replayed signature within the window is refused with 409 (in-process set,
+  resets on restart).
+- **Disabled boxes cannot be address targets**: `_set_targets` refuses a
+  disabled box, so you cannot build a forward/group that can never deliver.
 - **Sender-level blocklist**: a route rule may name an exact sender address
   (`peer: "alice@a.test"`) to block one federated sender rather than the whole
   domain. Checked on inbound relay alongside `@peer:<domain>`.

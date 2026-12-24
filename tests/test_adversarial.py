@@ -166,8 +166,7 @@ try:
     sig3 = hmac.new(SECRET.encode(), raw3, hashlib.sha256).hexdigest()
     st, b = req(PB, "POST", "/api/relay", {"X-Post-Signature": sig3}, raw=raw3)
     st2, b2 = req(PB, "POST", "/api/relay", {"X-Post-Signature": sig3}, raw=raw3)
-    if st == 200 and st2 == 200:
-        note("relay accepts a replayed signed envelope twice (no replay cache; within the 300s skew window it double-delivers)")
+    check("replayed envelope refused 409", st == 200 and st2 == 409, f"{st} {st2} {b2[:100]}")
 
     # spoof sender domain that IS linked but from a different peer? only one link per domain; ok.
     # stale timestamp
