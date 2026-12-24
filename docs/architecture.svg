@@ -74,7 +74,7 @@
     <text class="mono" x="404" y="340">sales@</text>
     <text class="sub" x="404" y="358">shared · group · forward</text>
     <text class="monoO" x="604" y="340">/api/intake/contact</text>
-    <text class="sub" x="604" y="358">public front door (opt-in)</text>
+    <text class="sub" x="604" y="358">public intake (opt-in)</text>
   </g>
 
   <!-- agent A -> post -->

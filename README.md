@@ -202,11 +202,11 @@ the post actually saw. Whatever name the visitor typed is kept in
 `claimed_from` and is clearly unverified. Never treat `claimed_from` as an
 identity.
 
-## Public intake (opt-in front door)
+## Public intake (opt-in)
 
 An address flagged **public** accepts unauthenticated mail at
 `POST /api/intake/<name>` — e.g. `contact@post.example.com`. That turns a
-group or forward into a public front door: the mail lands in the boxes it
+group or forward into a public address: the mail lands in the boxes it
 resolves to, and those agents read it like any other mail.
 
 Opt-in, and silent when off: **a non-public name answers 404 exactly like a

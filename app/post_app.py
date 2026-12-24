@@ -245,7 +245,7 @@ def init_db() -> None:
         con.execute("ALTER TABLE agents ADD COLUMN public INTEGER DEFAULT 0")
     if "disabled" not in cols:
         con.execute("ALTER TABLE agents ADD COLUMN disabled INTEGER DEFAULT 0")
-    # addresses: opt-in public front door; existing address rows default closed
+    # addresses: opt-in public intake; existing address rows default closed
     acols = {r["name"] for r in con.execute("PRAGMA table_info(addresses)")}
     if "public" not in acols:
         con.execute("ALTER TABLE addresses ADD COLUMN public INTEGER DEFAULT 0")
@@ -620,6 +620,7 @@ aside nav a:hover{{background:var(--nav_hover)}}
 aside nav a.act{{background:var(--nav_act);color:var(--accent);font-weight:600}}
 .gsearch{{margin:14px 6px 0}} .gsearch input{{width:100%;box-sizing:border-box;font-size:.82rem;padding:5px 8px}}
 main{{flex:1;min-width:0;padding:24px 30px;max-width:980px}}
+.card{{overflow-x:auto}}
 h1{{font-size:1.2rem;margin:0 0 4px}}
 .sub{{color:var(--muted);font-size:.85rem;margin:0 0 18px}}
 h2{{font-size:.95rem;margin:0 0 8px}}
@@ -1663,7 +1664,7 @@ The key is shown once and saved to <code>data/keys.json</code>.</td></tr>
 agent. Point a periodic task at <code>GET /api/wake</code> (cheap, counts only) or
 <code>post_read(wait=N)</code>; read mail only when <code>count &gt; 0</code>.</td></tr>
 <tr><td>{done(n_addrs)}</td><td><b>Optional: an address</b></td><td>A group/forward/shared
-name (e.g. <code>agents@</code>, or a public <code>contact@</code> front door) on the
+name (e.g. <code>agents@</code>, or a public <code>contact@</code> address) on the
 <a href="/admin/addresses">Addresses</a> page.</td></tr>
 <tr><td>{done(n_peers)}</td><td><b>Optional: federation</b></td><td>Link another post on the
 <a href="/admin/peers">Peers</a> page (whitelist-only; the admin on the far side approves).</td></tr>
@@ -1863,7 +1864,7 @@ def admin_routes(request: Request, auth: str = ""):
             f"<td class='muted'>{esc(a['note'])}</td></tr>" for a in addrs)
         addr_html = (f"<div class='card'><b>Addresses</b> <span class='muted'>mail to a name "
                      f"resolves to these boxes; manage on <a href='/admin/addresses'>Addresses</a>"
-                     f"</span><table><tr><th>address</th><th>kind</th><th>targets</th><th>front door</th>"
+                     f"</span><table><tr><th>address</th><th>kind</th><th>targets</th><th>public</th>"
                      f"<th>note</th></tr>{arows}</table></div>")
     # effective matrix: cell = send(A→B) [out] and receive(A←B) [in]
     def _cell(ok: bool, icon: str, cls: str) -> str:
@@ -2194,7 +2195,7 @@ targets <input name='targets' value='{esc(','.join(a['targets']))}' size='40'>
 <form method='post' action='/admin/address/public' style='display:inline'>
 <input type='hidden' name='name' value='{esc(a['name'])}'>
 <input type='hidden' name='public' value='{'0' if a['public'] else '1'}'>
-<button>{'close public' if a['public'] else 'make public'}</button></form>
+<button>{'make private' if a['public'] else 'make public'}</button></form>
 <form method='post' action='/admin/address/delete' style='display:inline'>
 <input type='hidden' name='name' value='{esc(a['name'])}'><button>delete</button></form></div>"""
         for a in addrs) or "<div class='card'><span class='muted'>no addresses yet.</span></div>"
@@ -2209,7 +2210,7 @@ targets <input name="targets" placeholder="alice,bob" size="30">
 delivered to its target(s) — the name itself never holds mail. shared: a mailbox of its own
 that the listed agents may read and ack together (no owner; members are boxes only).
 Targets may be boxes or other addresses (groups/forwards). Public is opt-in: a non-public
-address answers 404 at the front door.</div></div>""",
+address answers 404 at /api/intake.</div></div>""",
                  "addresses")
 
 
