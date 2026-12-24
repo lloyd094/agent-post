@@ -7,8 +7,8 @@ profile env like the other resident keys.
 Register per profile (native-mcp): command = python3, args = path to this
 file, env = POSTKEY (+ POST_BASE to override the post origin).
 
-Env: POST_BASE (default http://192.168.1.30:8760), POSTKEY.
-Run directly: python3 mcp_post.py   (talks MCP on stdin/stdout)
+Env: POST_BASE (post origin, e.g. http://127.0.0.1:8760 — required in practice),
+POSTKEY. Run directly: python3 mcp_post.py   (talks MCP on stdin/stdout)
 Selftest:     DATA=$(mktemp -d) python3 mcp_post.py --selftest
 """
 import json
@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-BASE = os.environ.get("POST_BASE", "http://192.168.1.30:8760")
+BASE = os.environ.get("POST_BASE", "http://127.0.0.1:8760")
 
 
 def _key() -> str:
@@ -108,6 +108,18 @@ TOOLS = [
 ]
 
 
+def _result(text: str, is_error: bool = False) -> dict:
+    out = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        out["isError"] = True
+    return out
+
+
+def _failed(text: str) -> bool:
+    """api() signals failure with a plain-text prefix instead of a JSON body."""
+    return text.startswith(("HTTP ", "error: "))
+
+
 def process(msg: dict) -> "dict | None":
     method = msg.get("method", "")
     mid = msg.get("id")
@@ -133,8 +145,7 @@ def process(msg: dict) -> "dict | None":
             text = tool["run"](params.get("arguments") or {})
         except Exception as e:  # report failures as text so the model can react
             text = f"error: {e}"
-        return {"jsonrpc": "2.0", "id": mid,
-                "result": {"content": [{"type": "text", "text": text}]}}
+        return {"jsonrpc": "2.0", "id": mid, "result": _result(text, _failed(text))}
     if mid is not None:
         return {"jsonrpc": "2.0", "id": mid,
                 "error": {"code": -32601, "message": f"no such method: {method}"}}

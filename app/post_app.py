@@ -45,7 +45,8 @@ DB_PATH = Path(os.environ.get("POST_DB", DATA / "post.db"))
 KEYS_FILE = Path(os.environ.get("POST_KEYS", DATA / "keys.json"))
 PORT = int(os.environ.get("POST_PORT", "8760"))
 POST_TOKEN = os.environ.get("POST_TOKEN", "")
-POST_COOKIE = "chris_post"
+POST_COOKIE = os.environ.get("POST_COOKIE", "post_admin")
+ADMIN_ACTOR = os.environ.get("POST_ADMIN_ACTOR", "admin")
 POST_MODE = os.environ.get("POST_MODE", "allow")
 RESIDENTS = [s.strip() for s in os.environ.get("RESIDENTS", "").split(",") if s.strip()]
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "90"))
@@ -178,18 +179,23 @@ def _rule_matches(peer: str, sender: str) -> bool:
 
 
 def best_rule(owner: str, direction: str, other: str) -> sqlite3.Row | None:
-    """Most specific rule (exact > @group > *) for owner+direction vs other."""
+    """Most specific rule (exact > @group > *) for owner+direction vs other.
+
+    Ties at the same specificity: deny beats allow (README contract), then the
+    newest row wins (a re-set rule replaces the old verdict).
+    """
     con = db()
     rows = con.execute("SELECT * FROM routes WHERE owner=? AND direction=? ORDER BY id",
                        (owner, direction)).fetchall()
     con.close()
-    best, best_rank = None, 99
+    best, best_key = None, None
     for r in rows:
         if not _rule_matches(r["peer"], other):
             continue
         rank = 2 if r["peer"] == "*" else 1 if r["peer"].startswith("@") else 0
-        if rank < best_rank:
-            best, best_rank = r, rank
+        key = (-rank, 0 if r["verdict"] == "deny" else 1, -r["id"])
+        if best_key is None or key < best_key:
+            best, best_key = r, key
     return best
 
 
@@ -317,13 +323,21 @@ def _auth_agent(request: Request, x_post_key: str = Header(default="")) -> str:
     return name
 
 
-@_app.post("/api/send")
-async def api_send(request: Request, x_post_key: str = Header(default="")):
-    sender = _auth_agent(request, x_post_key)
+async def _json_object(request: Request) -> dict:
+    """Trust boundary: request body must be a JSON object, else 400 (never 500)."""
     try:
         data = await request.json()
     except ValueError:
         raise HTTPException(400, "json body required")
+    if not isinstance(data, dict):
+        raise HTTPException(400, "json body must be an object")
+    return data
+
+
+@_app.post("/api/send")
+async def api_send(request: Request, x_post_key: str = Header(default="")):
+    sender = _auth_agent(request, x_post_key)
+    data = await _json_object(request)
     body = str(data.get("body", ""))
     if not body.strip():
         raise HTTPException(400, "body required")
@@ -383,6 +397,8 @@ def api_inbox(request: Request, unseen: int = 1, wait: int = 0, limit: int = 100
               x_post_key: str = Header(default="")):
     me = _auth_agent(request, x_post_key)
     wait = max(0, min(wait, WAIT_MAX))
+    limit = max(1, min(limit, 200))
+    unseen = 1 if unseen else 0
     deadline = time.monotonic() + wait
     con = db()
     while True:
@@ -401,16 +417,17 @@ def api_inbox(request: Request, unseen: int = 1, wait: int = 0, limit: int = 100
 @_app.post("/api/ack")
 async def api_ack(request: Request, x_post_key: str = Header(default="")):
     me = _auth_agent(request, x_post_key)
-    try:
-        data = await request.json()
-    except ValueError:
-        raise HTTPException(400, "json body required")
+    data = await _json_object(request)
     con = db()
-    if data.get("all"):
+    if data.get("all") is True:
         cur = con.execute("UPDATE messages SET acked_at=? WHERE recipient=? AND acked_at IS NULL",
                           (now(), me))
     else:
-        ids = [str(i) for i in data.get("ids", [])]
+        ids = data.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            con.close()
+            raise HTTPException(400, "ids must be a list of message ids")
+        ids = [str(i) for i in (ids or [])]
         cur = _acked(con, me, ids, now()) if ids else None
     n = cur.rowcount if cur is not None else 0
     con.commit()
@@ -427,13 +444,18 @@ def _acked(con: sqlite3.Connection, me: str, ids: list, t: int):
 
 # ---------- admin auth ----------
 
+def _token_eq(got: str, want: str) -> bool:
+    """Constant-time token compare; non-ASCII input can't crash the gate."""
+    return bool(want) and bool(got) and secrets.compare_digest(got.encode(), want.encode())
+
+
 def admin_cookie(request: Request) -> bool:
-    return bool(POST_TOKEN) and request.cookies.get(POST_COOKIE, "") == POST_TOKEN
+    return _token_eq(request.cookies.get(POST_COOKIE, ""), POST_TOKEN)
 
 
-def admin_api(request: Request, x_post_token: str = Header(default="")) -> None:
+def admin_api(request: Request, x_post_token: str = "") -> None:
     """Trust boundary for /api/admin + /admin action posts: token or cookie."""
-    if not (admin_cookie(request) or (POST_TOKEN and x_post_token == POST_TOKEN)):
+    if not (admin_cookie(request) or _token_eq(x_post_token, POST_TOKEN)):
         raise HTTPException(403, "admin seat only")
 
 
@@ -442,7 +464,7 @@ def admin_gate(request: Request, auth: str = ""):
     if not POST_TOKEN:
         return False, _html("unconfigured",
                             '<div class="card">POST_TOKEN is not set — the admin seat is closed.</div>')
-    if auth == POST_TOKEN:
+    if _token_eq(auth, POST_TOKEN):
         resp = RedirectResponse("/admin", 303)
         resp.set_cookie(POST_COOKIE, POST_TOKEN, httponly=True, samesite="lax",
                         max_age=365 * 86400, path="/")
@@ -450,7 +472,7 @@ def admin_gate(request: Request, auth: str = ""):
     if not admin_cookie(request):
         return False, _html("seat", """<div class="card"><div class="m">paste the admin token once —
 this browser remembers you for a year. The token lives in the container env
-(<code>POST_TOKEN</code> on cipher).</div>
+(<code>POST_TOKEN</code> on the host).</div>
 <form method="get" action="/admin"><input type="password" name="auth" placeholder="admin token" required>
 <button type="submit">enter</button></form></div>""")
     return True, None
@@ -488,7 +510,7 @@ def admin_home(request: Request, auth: str = ""):
 <div class="card"><b>Mint a box</b> <span class="muted">(key is shown once and stored in data/keys.json)</span>
 <form method="post" action="/admin/box/mint">
 name <input name="name" required pattern="[a-z0-9_-]+" placeholder="slug"> 
-host <input name="host" placeholder="specter / cipher / …"> <button>mint</button></form></div>
+host <input name="host" placeholder="hostname / …"> <button>mint</button></form></div>
 """, "boxes")
 
 
@@ -505,7 +527,7 @@ async def admin_mint(request: Request):
         con.close()
         raise HTTPException(409, f"box {name} already exists")
     key = _mint(con, name, host)
-    audit(con, "chris", "", name, "changed", f"box minted (host={host or '?'})")
+    audit(con, ADMIN_ACTOR, "", name, "changed", f"box minted (host={host or '?'})")
     con.commit()
     con.close()
     return _html("minted", f"""<div class="card"><b>Box <code>{esc(name)}</code> minted.</b>
@@ -522,7 +544,7 @@ async def admin_revoke(request: Request):
     name = str(form.get("name", "")).strip().lower()
     con = db()
     if con.execute("DELETE FROM agents WHERE name=?", (name,)).rowcount:
-        audit(con, "chris", name, "", "changed", "box revoked")
+        audit(con, ADMIN_ACTOR, name, "", "changed", "box revoked")
     con.commit()
     con.close()
     return RedirectResponse("/admin", 303)
@@ -578,6 +600,33 @@ reason <input name="reason" placeholder="why (audited)">
                  f"<th>verdict</th><th>reason</th><th></th></tr>{rule_rows}</table></div>{form}", "routes")
 
 
+def _validate_rule(con: sqlite3.Connection, owner: str, peer: str,
+                   direction: str, verdict: str) -> None:
+    """Shared rule guard for the form and API lanes: 400 on anything bogus."""
+    if direction not in ("send", "receive") or verdict not in ("allow", "deny"):
+        raise HTTPException(400, "bad direction/verdict")
+    if not owner or not peer:
+        raise HTTPException(400, "owner and peer required")
+    if not con.execute("SELECT 1 FROM agents WHERE name=?", (owner,)).fetchone():
+        raise HTTPException(400, f"no such box: {owner}")
+    if peer == "*":
+        return
+    if peer.startswith("@"):
+        if not con.execute("SELECT 1 FROM groups_ WHERE name=?", (peer[1:],)).fetchone():
+            raise HTTPException(400, f"no such group: {peer}")
+    elif not con.execute("SELECT 1 FROM agents WHERE name=?", (peer,)).fetchone():
+        raise HTTPException(400, f"no such box: {peer}")
+
+
+def _set_rule(con: sqlite3.Connection, owner: str, peer: str, direction: str,
+              verdict: str, reason: str) -> None:
+    """Set = replace. One row per (owner, direction, peer); re-setting flips it."""
+    con.execute("DELETE FROM routes WHERE owner=? AND direction=? AND peer=?",
+                (owner, direction, peer))
+    con.execute("INSERT INTO routes(owner,peer,direction,verdict,reason,changed_at) VALUES(?,?,?,?,?,?)",
+                (owner, peer, direction, verdict, reason, now()))
+
+
 @_app.post("/admin/rule/set")
 async def admin_rule_set(request: Request):
     admin_api(request)
@@ -587,14 +636,14 @@ async def admin_rule_set(request: Request):
     peer = str(form.get("peer", "")).strip().lower()
     verdict = str(form.get("verdict", "")).strip()
     reason = str(form.get("reason", "")).strip()[:200]
-    if direction not in ("send", "receive") or verdict not in ("allow", "deny"):
-        raise HTTPException(400, "bad direction/verdict")
-    if not owner or not peer:
-        raise HTTPException(400, "owner and peer required")
     con = db()
-    con.execute("INSERT INTO routes(owner,peer,direction,verdict,reason,changed_at) VALUES(?,?,?,?,?,?)",
-                (owner, peer, direction, verdict, reason, now()))
-    audit(con, "chris", owner, peer, "changed",
+    try:
+        _validate_rule(con, owner, peer, direction, verdict)
+    except HTTPException:
+        con.close()
+        raise
+    _set_rule(con, owner, peer, direction, verdict, reason)
+    audit(con, ADMIN_ACTOR, owner, peer, "changed",
           f"rule {direction} {verdict} ({peer}): {reason or 'no reason'}")
     con.commit()
     con.close()
@@ -605,12 +654,15 @@ async def admin_rule_set(request: Request):
 async def admin_rule_clear(request: Request):
     admin_api(request)
     form = await request.form()
-    rid = int(form.get("id", "0"))
+    try:
+        rid = int(form.get("id", "0"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "bad rule id")
     con = db()
     row = con.execute("SELECT owner,peer,direction,verdict FROM routes WHERE id=?", (rid,)).fetchone()
     if row:
         con.execute("DELETE FROM routes WHERE id=?", (rid,))
-        audit(con, "chris", row["owner"], row["peer"], "changed",
+        audit(con, ADMIN_ACTOR, row["owner"], row["peer"], "changed",
               f"rule cleared ({row['direction']} {row['verdict']} {row['peer']})")
     con.commit()
     con.close()
@@ -656,7 +708,7 @@ async def admin_group_new(request: Request):
         raise HTTPException(400, "group name must be a slug")
     con = db()
     con.execute("INSERT OR IGNORE INTO groups_(name, created_at) VALUES(?,?)", (name, now()))
-    audit(con, "chris", name, "", "changed", "group created")
+    audit(con, ADMIN_ACTOR, name, "", "changed", "group created")
     con.commit()
     con.close()
     return RedirectResponse("/admin/groups", 303)
@@ -668,9 +720,12 @@ async def admin_group_add(request: Request):
     form = await request.form()
     grp, name = str(form.get("grp", "")).strip().lower(), str(form.get("name", "")).strip().lower()
     con = db()
+    if not con.execute("SELECT 1 FROM groups_ WHERE name=?", (grp,)).fetchone():
+        con.close()
+        raise HTTPException(404, f"no such group: {grp}")
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         con.execute("INSERT OR IGNORE INTO members(grp,name) VALUES(?,?)", (grp, name))
-        audit(con, "chris", grp, name, "changed", "added to group")
+        audit(con, ADMIN_ACTOR, grp, name, "changed", "added to group")
     con.commit()
     con.close()
     return RedirectResponse("/admin/groups", 303)
@@ -683,7 +738,7 @@ async def admin_group_remove(request: Request):
     grp, name = str(form.get("grp", "")).strip().lower(), str(form.get("name", "")).strip().lower()
     con = db()
     con.execute("DELETE FROM members WHERE grp=? AND name=?", (grp, name))
-    audit(con, "chris", grp, name, "changed", "removed from group")
+    audit(con, ADMIN_ACTOR, grp, name, "changed", "removed from group")
     con.commit()
     con.close()
     return RedirectResponse("/admin/groups", 303)
@@ -697,7 +752,7 @@ async def admin_group_delete(request: Request):
     con = db()
     con.execute("DELETE FROM members WHERE grp=?", (grp,))
     con.execute("DELETE FROM groups_ WHERE name=?", (grp,))
-    audit(con, "chris", grp, "", "changed", "group deleted")
+    audit(con, ADMIN_ACTOR, grp, "", "changed", "group deleted")
     con.commit()
     con.close()
     return RedirectResponse("/admin/groups", 303)
@@ -739,7 +794,7 @@ def admin_messages(request: Request, thread: str = "", sender: str = "", auth: s
             con.close()
             return _html("mail", "<div class='sub'>no such thread.</div><a href='/admin/messages'>← index</a>", "mail")
         # auditing is itself audited: log the view
-        audit(con, "chris", "", thread, "viewed", f"thread read ({len(msgs)} messages)")
+        audit(con, ADMIN_ACTOR, "", thread, "viewed", f"thread read ({len(msgs)} messages)")
         con.commit()
         con.close()
         body = "".join(
@@ -772,12 +827,9 @@ def admin_messages(request: Request, thread: str = "", sender: str = "", auth: s
 
 @_app.post("/api/admin/box")
 async def api_admin_box(request: Request, x_post_token: str = Header(default="")):
-    if not (POST_TOKEN and x_post_token == POST_TOKEN):
+    if not _token_eq(x_post_token, POST_TOKEN):
         raise HTTPException(403, "admin seat only")
-    try:
-        data = await request.json()
-    except ValueError:
-        raise HTTPException(400, "json body required")
+    data = await _json_object(request)
     name = str(data.get("name", "")).strip().lower()
     if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
         raise HTTPException(400, "name must be a slug")
@@ -786,7 +838,7 @@ async def api_admin_box(request: Request, x_post_token: str = Header(default="")
         con.close()
         return {"ok": False, "error": "exists"}
     key = _mint(con, name, str(data.get("host", ""))[:40])
-    audit(con, "atlas", "", name, "changed", f"box minted via api (host={data.get('host', '?')})")
+    audit(con, ADMIN_ACTOR, "", name, "changed", f"box minted via api (host={data.get('host', '?')})")
     con.commit()
     con.close()
     return {"ok": True, "name": name, "key": key}
@@ -794,22 +846,21 @@ async def api_admin_box(request: Request, x_post_token: str = Header(default="")
 
 @_app.post("/api/admin/rule")
 async def api_admin_rule(request: Request, x_post_token: str = Header(default="")):
-    if not (POST_TOKEN and x_post_token == POST_TOKEN):
+    if not _token_eq(x_post_token, POST_TOKEN):
         raise HTTPException(403, "admin seat only")
-    try:
-        data = await request.json()
-    except ValueError:
-        raise HTTPException(400, "json body required")
+    data = await _json_object(request)
     owner = str(data.get("owner", "")).strip().lower()
     peer = str(data.get("peer", "")).strip().lower()
     direction = str(data.get("direction", "")).strip()
     verdict = str(data.get("verdict", "")).strip()
-    if direction not in ("send", "receive") or verdict not in ("allow", "deny") or not owner or not peer:
-        raise HTTPException(400, "bad rule")
     con = db()
-    con.execute("INSERT INTO routes(owner,peer,direction,verdict,reason,changed_at) VALUES(?,?,?,?,?,?)",
-                (owner, peer, direction, verdict, str(data.get("reason", ""))[:200], now()))
-    audit(con, "atlas", owner, peer, "changed", f"rule {direction} {verdict} ({peer}) via api")
+    try:
+        _validate_rule(con, owner, peer, direction, verdict)
+    except HTTPException:
+        con.close()
+        raise
+    _set_rule(con, owner, peer, direction, verdict, str(data.get("reason", ""))[:200])
+    audit(con, ADMIN_ACTOR, owner, peer, "changed", f"rule {direction} {verdict} ({peer}) via api")
     con.commit()
     con.close()
     return {"ok": True}

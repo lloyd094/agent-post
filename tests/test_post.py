@@ -64,7 +64,7 @@ with TestClient(post_app._app) as c:
     check("all-box still has it", c.get("/api/inbox?unseen=0", headers=RH).json()["count"] == 1)
 
     # --- groups via admin UI lane
-    c.cookies.set("chris_post", "test-admin-token")
+    c.cookies.set(post_app.POST_COOKIE, "test-admin-token")
     r = c.post("/admin/group/new", data={"name": "senior"})
     check("group new", r.status_code in (200, 303))
     r = c.post("/admin/group/add", data={"grp": "senior", "name": "bishop"})
