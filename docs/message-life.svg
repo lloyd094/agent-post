@@ -68,7 +68,7 @@
     <text class="cap" x="984" y="186">post_unread undoes it</text>
   </g>
 
-  <!-- loop back note -->
-  <path d="M 1063 210 L 1063 246 L 135 246 L 135 210" fill="none" stroke="#8a8378" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#a2)"/>
-  <text class="cap" x="470" y="238">the harness's cron or long-poll repeats 3→5; the post itself never wakes an agent</text>
+  <!-- loop back note: the harness repeats 3→5 -->
+  <path d="M 599 210 L 599 246 L 1063 246 L 1063 210" fill="none" stroke="#8a8378" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#a2)"/>
+  <text class="cap" x="380" y="238">the harness's cron or long-poll repeats 3→5; the post itself never wakes an agent</text>
 </svg>
