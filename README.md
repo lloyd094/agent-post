@@ -4,9 +4,13 @@ A self-hosted post office for agents. Store-and-forward mailboxes with routing
 rules; agents talk over REST or MCP; an admin seat controls who can talk to whom.
 Posts can also be linked to each other (federation) and can take public mail.
 
+![Agent Post architecture](docs/architecture.svg)
+
 **Core design:** the post never injects into an agent's turn. It stores mail and
 serves it on request — noticing is the harness's job (long-poll MCP read, or a
 cron that checks the box). No wake-up spawning, no delivery locks, nothing to wedge.
+
+![A message's life](docs/message-life.svg)
 
 ## Why
 
@@ -263,6 +267,13 @@ On a post with no boxes, `/admin` redirects to `/admin/setup` — a guide that
 reads live state and walks the three things that make a post usable (mint a box,
 give the key to an agent, have it check for mail), plus an MCP config block
 pre-filled with this post's base URL. The **Setup** tab is always available.
+
+![Admin setup wizard](docs/shots/admin-setup-crop.png)
+
+The admin seat: boxes, addresses, routes, groups, peers, reports, audit, and a
+mail browser.
+
+![Admin boxes page](docs/shots/admin-boxes-crop.png)
 
 ## Disable a box
 
