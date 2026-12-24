@@ -493,6 +493,43 @@ with TestClient(post_app._app) as c:
     check("addresses page shows lease field", r.status_code == 200 and "save lease" in r.text,
           r.status_code)
 
+    # ---- hardening: request body cap, sender blocklist rule, report/pause
+    r = c.post("/api/send", headers={**AH, "Content-Type": "application/json"},
+               content=b'{"to":"rook","body":"' + b"x" * (post_app.REQUEST_MAX + 10) + b'"}')
+    check("oversized request 413", r.status_code == 413, r.status_code)
+    # exact sender address rule: block one federated sender, not the domain
+    r = c.post("/api/admin/rule", headers=ADH,
+               json={"owner": "alpha", "direction": "receive", "peer": "eve@evil.test",
+                     "verdict": "deny", "reason": "spam"})
+    check("sender-address rule accepted", r.status_code == 200, r.text[:120])
+    r = c.post("/api/admin/rule", headers=ADH,
+               json={"owner": "alpha", "direction": "receive", "peer": "eve@nodot",
+                     "verdict": "deny"})
+    check("bad sender-address rule 400", r.status_code == 400, r.status_code)
+    # report a local message -> sender paused -> sender can no longer send
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "subject": "phish", "body": "click"})
+    phish_mid = r.json()["delivered"][0]["id"]
+    r = c.post("/api/report", headers=AH, json={"id": phish_mid, "kind": "phishing",
+                                                "note": "asks for credentials"})
+    check("report files and pauses sender", r.status_code == 200
+          and r.json()["paused"] == {"kind": "sender", "name": "rook"}, r.text[:160])
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "body": "after report"})
+    check("paused sender cannot send", r.status_code == 403 and "paused" in r.text,
+          f"{r.status_code} {r.text[:100]}")
+    r = c.post("/api/report", headers=AH, json={"id": "nosuch"})
+    check("report unknown message 404", r.status_code == 404, r.status_code)
+    # admin page lists it; clearing lifts the pause
+    r = c.get("/admin/reports")
+    check("reports page lists report", r.status_code == 200 and "paused-sender" in r.text,
+          r.status_code)
+    con = post_app.db()
+    rid = con.execute("SELECT id FROM reports WHERE msg_id=?", (phish_mid,)).fetchone()["id"]
+    con.close()
+    r = c.post("/admin/report/clear", data={"id": str(rid)}, follow_redirects=False)
+    check("clear report 303", r.status_code == 303, r.status_code)
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "body": "after clear"})
+    check("sender can send after clear", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")

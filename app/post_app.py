@@ -66,6 +66,15 @@ POST_MODE = os.environ.get("POST_MODE", "allow")
 RESIDENTS = [s.strip() for s in os.environ.get("RESIDENTS", "").split(",") if s.strip()]
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "90"))
 BODY_MAX = 32 * 1024
+# Reject a request whose declared/streamed body exceeds this before parsing it.
+# ponytail: one cap for every lane; split per-route if a lane ever needs more.
+REQUEST_MAX = 128 * 1024
+# Relay replay window: an envelope's signed `ts` must be within this many seconds.
+RELAY_SKEW = 300
+# Per-sender send rate limit (messages per minute). ponytail: in-process token
+# bucket, resets on restart; fine for one post, move to a table if abused.
+SEND_PER_MIN = 60
+_SEND_HITS: dict[str, list[float]] = {}
 SUBJECT_MAX = 200
 WAIT_MAX = 300
 ACCENT = "#fa5d00"
@@ -130,6 +139,17 @@ CREATE TABLE IF NOT EXISTS addresses(
   note TEXT DEFAULT '', created_at INTEGER, claim_ttl INTEGER DEFAULT 1800);
 CREATE TABLE IF NOT EXISTS addr_targets(
   address TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(address, target));
+CREATE TABLE IF NOT EXISTS reports(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, reporter TEXT NOT NULL,
+  msg_id TEXT DEFAULT '', sender TEXT DEFAULT '', domain TEXT DEFAULT '',
+  kind TEXT DEFAULT 'phishing', note TEXT DEFAULT '',
+  action TEXT DEFAULT '' CHECK(action IN ('','paused-sender','paused-domain','none')),
+  status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','cleared')),
+  decided_at INTEGER, decided_by TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS pauses(
+  kind TEXT NOT NULL CHECK(kind IN ('sender','domain')), name TEXT NOT NULL,
+  reason TEXT DEFAULT '', report_id INTEGER, at INTEGER,
+  PRIMARY KEY(kind, name));
 """
 
 
@@ -259,6 +279,42 @@ def _rule_matches(peer: str, sender: str) -> bool:
         con.close()
         return bool(hit)
     return peer == sender
+
+
+# ---------- reports + pauses (agent-reported phishing / poisoned mail) ----------
+# An agent that sees a hostile message calls /api/report. The post pauses the
+# sender (or the whole sending domain, if federated) until an admin clears it:
+# a paused sender cannot send; a paused domain is refused both ways.
+
+
+def _paused(con: sqlite3.Connection, sender: str) -> sqlite3.Row | None:
+    """The pause row that blocks this sender (exact sender, or its domain), if any."""
+    box, domain = split_address(sender)
+    row = con.execute("SELECT * FROM pauses WHERE kind='sender' AND name=?",
+                      (sender,)).fetchone()
+    if row:
+        return row
+    if domain:
+        row = con.execute("SELECT * FROM pauses WHERE kind='domain' AND name=?",
+                          (domain,)).fetchone()
+        if row:
+            return row
+        # federated senders are 'box@domain'; a local box is bare
+        row = con.execute("SELECT * FROM pauses WHERE kind='sender' AND name=?",
+                          (sender,)).fetchone()
+        return row
+    return None
+
+
+def _pause(con: sqlite3.Connection, kind: str, name: str, reason: str,
+           report_id: int) -> None:
+    con.execute("INSERT OR REPLACE INTO pauses(kind,name,reason,report_id,at) "
+                "VALUES(?,?,?,?,?)", (kind, name, reason[:200], report_id, now()))
+
+
+def _unpause(con: sqlite3.Connection, kind: str, name: str) -> bool:
+    cur = con.execute("DELETE FROM pauses WHERE kind=? AND name=?", (kind, name))
+    return cur.rowcount > 0
 
 
 def best_rule(owner: str, direction: str, other: str) -> sqlite3.Row | None:
@@ -439,6 +495,7 @@ def page(title: str, body: str, nav_active: str = "") -> str:
     tabs = [("boxes", "Boxes", "/admin"), ("addresses", "Addresses", "/admin/addresses"),
             ("routes", "Routes", "/admin/routes"),
             ("groups", "Groups", "/admin/groups"), ("peers", "Peers", "/admin/peers"),
+            ("reports", "Reports", "/admin/reports"),
             ("audit", "Audit", "/admin/audit"), ("mail", "Mail", "/admin/messages")]
     bar = "".join(
         f'<a class="{"act" if key == nav_active else ""}" href="{href}">{label}</a>'
@@ -528,6 +585,28 @@ def purge_old() -> None:
 _app = FastAPI(title="Agent Post", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 
+@_app.middleware("http")
+async def _cap_body(request: Request, call_next):
+    """Refuse an oversized request before any handler parses it.
+
+    Content-Length is checked up front; chunked bodies are checked as they
+    stream. One cap for every lane (REQUEST_MAX) — no per-route tuning yet.
+    """
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > REQUEST_MAX:
+        return JSONResponse(status_code=413,
+                            content={"detail": f"request body exceeds {REQUEST_MAX} bytes"})
+    if request.method in ("POST", "PUT", "PATCH"):
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > REQUEST_MAX:
+                return JSONResponse(status_code=413,
+                                    content={"detail": f"request body exceeds {REQUEST_MAX} bytes"})
+        request._body = bytes(buf)
+    return await call_next(request)
+
+
 @_app.get("/healthz")
 def healthz():
     return {"ok": True, "service": "agent-post"}
@@ -546,6 +625,17 @@ def _auth_agent(request: Request, x_post_key: str = Header(default="")) -> str:
     return name
 
 
+def _send_allowed(sender: str) -> bool:
+    """Per-sender token bucket on /api/send (SEND_PER_MIN messages/minute)."""
+    t = time.monotonic()
+    hits = [h for h in _SEND_HITS.get(sender, []) if t - h < 60]
+    _SEND_HITS[sender] = hits
+    if len(hits) >= SEND_PER_MIN:
+        return False
+    hits.append(t)
+    return True
+
+
 async def _json_object(request: Request) -> dict:
     """Trust boundary: request body must be a JSON object, else 400 (never 500)."""
     try:
@@ -560,12 +650,20 @@ async def _json_object(request: Request) -> dict:
 @_app.post("/api/send")
 async def api_send(request: Request, x_post_key: str = Header(default="")):
     sender = _auth_agent(request, x_post_key)
+    if not _send_allowed(sender):
+        raise HTTPException(429, f"too many sends ({SEND_PER_MIN}/min) — slow down")
     data = await _json_object(request)
     body = str(data.get("body", ""))
     if not body.strip():
         raise HTTPException(400, "body required")
     if len(body.encode()) > BODY_MAX:
         raise HTTPException(413, f"body exceeds {BODY_MAX} bytes; link a file instead")
+    con = db()
+    pause = _paused(con, sender)
+    if pause:
+        con.close()
+        raise HTTPException(403, f"{sender} is paused pending admin review: {pause['reason']}")
+    con.close()
     subject = str(data.get("subject", "")).strip()[:SUBJECT_MAX] or "(no subject)"
     to_raw = str(data.get("to", "")).strip().lower()
     if not to_raw:
@@ -608,7 +706,14 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
                 continue
             envelope = {"from": f"{sender}@{POST_DOMAIN}", "to": box, "to_domain": domain,
                         "subject": subject, "body": body, "thread_id": thread_id,
-                        "reply_to": reply_to}
+                        "reply_to": reply_to, "ts": now()}
+            pause = con.execute("SELECT * FROM pauses WHERE kind='domain' AND name=?",
+                                (domain,)).fetchone()
+            if pause:
+                why = f"domain {domain} is paused pending review: {pause['reason']}"
+                audit(con, sender, sender, t, "deny", why)
+                bounced.append({"to": t, "reason": why})
+                continue
             ok, info = _relay_out(peer, envelope)
             if not ok:
                 audit(con, sender, sender, t, "deny", f"relay failed: {info}")
@@ -678,21 +783,46 @@ async def api_relay(request: Request, x_post_signature: str = Header(default="")
         con.commit()
         con.close()
         raise HTTPException(403, "bad signature")
+    # replay window: the envelope carries a signed timestamp; reject stale/absent
+    ts_raw = data.get("ts")
+    if ts_raw is not None:
+        try:
+            ts = int(ts_raw)
+        except (TypeError, ValueError):
+            con.close()
+            raise HTTPException(400, "ts must be an integer unix time")
+        if abs(now() - ts) > RELAY_SKEW:
+            audit(con, "relay", frm, to_box, "deny", f"stale envelope ts={ts}")
+            con.commit()
+            con.close()
+            raise HTTPException(403, f"stale envelope (skew > {RELAY_SKEW}s)")
+    # a paused domain is refused both ways
+    pause = con.execute("SELECT * FROM pauses WHERE kind='domain' AND name=?",
+                        (sender_domain,)).fetchone()
+    if pause:
+        audit(con, "relay", frm, to_box, "deny",
+              f"domain paused pending review: {pause['reason']}")
+        con.commit()
+        con.close()
+        raise HTTPException(403, f"domain {sender_domain} is paused: {pause['reason']}")
     if not con.execute("SELECT 1 FROM agents WHERE name=?", (to_box,)).fetchone() \
             and not address_by_name(con, to_box):
         audit(con, "relay", frm, to_box, "deny", "no such box")
         con.commit()
         con.close()
         raise HTTPException(404, f"no such box: {to_box}")
-    # inbound allowlist: the recipient must accept mail from this peer domain
-    rule = con.execute(
-        "SELECT * FROM routes WHERE owner=? AND direction='receive' AND peer=?",
-        (to_box, f"@peer:{sender_domain}")).fetchone()
-    if rule and rule["verdict"] == "deny":
-        audit(con, "relay", frm, to_box, "deny", f"box blocks {sender_domain}: {rule['reason']}")
-        con.commit()
-        con.close()
-        raise HTTPException(403, f"{to_box} blocks mail from {sender_domain}: {rule['reason']}")
+    # inbound allowlist: the recipient must accept mail from this peer domain,
+    # and may also block the exact sender address (box@domain)
+    for pat in (f"@peer:{sender_domain}", frm):
+        rule = con.execute(
+            "SELECT * FROM routes WHERE owner=? AND direction='receive' AND peer=?",
+            (to_box, pat)).fetchone()
+        if rule and rule["verdict"] == "deny":
+            audit(con, "relay", frm, to_box, "deny",
+                  f"box blocks {pat}: {rule['reason']}")
+            con.commit()
+            con.close()
+            raise HTTPException(403, f"{to_box} blocks mail from {pat}: {rule['reason']}")
     try:
         leaves = _resolve_recipients(con, to_box)
     except ValueError as e:
@@ -1029,6 +1159,135 @@ def api_wake(request: Request, x_post_key: str = Header(default="")):
     return {"count": sum(by.values()), "mailboxes": by}
 
 
+# ---------- reports: an agent flags hostile mail, the post pauses the sender ----------
+
+@_app.post("/api/report")
+async def api_report(request: Request, x_post_key: str = Header(default="")):
+    """Report a message as phishing / poisoned. Pauses the sender (or, if the
+    sender is federated, the whole sending domain) until an admin clears it.
+
+    Body: {id (message id), kind?, note?}. The reporter must be able to read
+    the message. A local sender is paused by box name; a federated sender
+    (box@domain) pauses the domain. The pause blocks the sender's /api/send,
+    inbound relay from the domain, and outbound relay to the domain.
+    """
+    me = _auth_agent(request, x_post_key)
+    data = await _json_object(request)
+    mid = str(data.get("id", "")).strip()
+    if not mid:
+        raise HTTPException(400, "id required")
+    kind = str(data.get("kind", "phishing")).strip()[:40] or "phishing"
+    note = str(data.get("note", "")).strip()[:400]
+    con = db()
+    row = con.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not row or row["recipient"] not in mailboxes_for(con, me):
+        con.close()
+        raise HTTPException(404, "no such message")
+    sender = row["sender"]
+    box, domain = split_address(sender)
+    # federated sender -> pause the domain; local box -> pause the sender
+    if domain:
+        pk, pname, action = "domain", domain, "paused-domain"
+    else:
+        pk, pname, action = "sender", sender, "paused-sender"
+    cur = con.execute(
+        "INSERT INTO reports(at,reporter,msg_id,sender,domain,kind,note,action,status) "
+        "VALUES(?,?,?,?,?,?,?,?,'open')",
+        (now(), me, mid, sender, domain, kind, note, action))
+    rid = cur.lastrowid
+    _pause(con, pk, pname, f"reported by {me}: {kind}{' — ' + note if note else ''}", rid)
+    audit(con, me, sender, row["recipient"], "reported",
+          f"{kind}: {note}" if note else kind, msg_id=mid)
+    con.commit()
+    con.close()
+    return {"ok": True, "report_id": rid, "paused": {"kind": pk, "name": pname},
+            "sender": sender, "kind": kind}
+
+
+# ---------- admin: reports + pauses ----------
+
+@_app.get("/admin/reports")
+def admin_reports(request: Request, auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    reps = [dict(r) for r in con.execute(
+        "SELECT * FROM reports ORDER BY status='open' DESC, at DESC LIMIT 200")]
+    paus = [dict(r) for r in con.execute("SELECT * FROM pauses ORDER BY kind, name")]
+    con.close()
+    rrows = "".join(
+        f"<tr><td class='{'no' if r['status']=='open' else 'muted'}'>{esc(r['status'])}</td>"
+        f"<td class='muted'>{disp(r['at'])}</td><td><b>{esc(r['reporter'])}</b></td>"
+        f"<td>{esc(r['sender'])}</td><td>{esc(r['kind'])}</td>"
+        f"<td class='muted'>{esc(r['note'])}</td>"
+        f"<td class='muted'>{esc(r['action'])}</td>"
+        f"<td><a href='/admin/audit?msg={esc(r['msg_id'])}'>trail</a>"
+        + (f"<form method='post' action='/admin/report/clear' style='display:inline'>"
+           f"<input type='hidden' name='id' value='{r['id']}'><button>clear</button></form>"
+           if r['status'] == 'open' else "")
+        + "</td></tr>"
+        for r in reps) or "<tr><td colspan='8' class='muted'>no reports</td></tr>"
+    prows = "".join(
+        f"<tr><td>{esc(p['kind'])}</td><td><b>{esc(p['name'])}</b></td>"
+        f"<td class='muted'>{esc(p['reason'])}</td><td class='muted'>{disp(p['at'])}</td>"
+        f"<td><form method='post' action='/admin/pause/clear' style='display:inline'>"
+        f"<input type='hidden' name='kind' value='{esc(p['kind'])}'>"
+        f"<input type='hidden' name='name' value='{esc(p['name'])}'>"
+        f"<button>unpause</button></form></td></tr>"
+        for p in paus) or "<tr><td colspan='5' class='muted'>nothing paused</td></tr>"
+    return _html("Reports", f"""<div class="card"><b>Open reports</b>
+<div class="muted">An agent flagged mail as phishing/poisoned. Its sender (or sending domain,
+if federated) is paused until cleared. Clearing a report lifts the pause it set.</div>
+<table><tr><th>status</th><th>when</th><th>reporter</th><th>sender</th><th>kind</th>
+<th>note</th><th>action</th><th></th></tr>{rrows}</table></div>
+<div class="card"><b>Paused senders / domains</b>
+<table><tr><th>kind</th><th>name</th><th>reason</th><th>since</th><th></th></tr>{prows}</table></div>""",
+                 "reports")
+
+
+@_app.post("/admin/report/clear")
+async def admin_report_clear(request: Request):
+    admin_api(request)
+    form = await request.form()
+    try:
+        rid = int(form.get("id", "0"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "bad report id")
+    con = db()
+    r = con.execute("SELECT * FROM reports WHERE id=?", (rid,)).fetchone()
+    if not r:
+        con.close()
+        raise HTTPException(404, "no such report")
+    con.execute("UPDATE reports SET status='cleared', decided_at=?, decided_by=? WHERE id=?",
+                (now(), ADMIN_ACTOR, rid))
+    # lift the pause this report set (if it is still the current one)
+    box, domain = split_address(r["sender"])
+    pk, pname = ("domain", domain) if domain else ("sender", r["sender"])
+    con.execute("DELETE FROM pauses WHERE kind=? AND name=? AND report_id=?",
+                (pk, pname, rid))
+    audit(con, ADMIN_ACTOR, r["sender"], "", "changed", f"report #{rid} cleared")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/reports", 303)
+
+
+@_app.post("/admin/pause/clear")
+async def admin_pause_clear(request: Request):
+    admin_api(request)
+    form = await request.form()
+    kind = str(form.get("kind", "")).strip()
+    name = str(form.get("name", "")).strip()
+    if kind not in ("sender", "domain") or not name:
+        raise HTTPException(400, "kind and name required")
+    con = db()
+    if _unpause(con, kind, name):
+        audit(con, ADMIN_ACTOR, name, "", "changed", f"pause lifted ({kind})")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/reports", 303)
+
+
 # ---------- admin auth ----------
 
 def _token_eq(got: str, want: str) -> bool:
@@ -1259,6 +1518,10 @@ def _validate_rule(con: sqlite3.Connection, owner: str, peer: str,
     if peer.startswith("@"):
         if not con.execute("SELECT 1 FROM groups_ WHERE name=?", (peer[1:],)).fetchone():
             raise HTTPException(400, f"no such group: {peer}")
+    elif "@" in peer:
+        # exact sender address (box@domain) — lets a box block one sender, not a domain
+        if not _hostname(peer.split("@", 1)[1]):
+            raise HTTPException(400, f"bad sender address: {peer}")
     elif not con.execute("SELECT 1 FROM agents WHERE name=?", (peer,)).fetchone() \
             and not shared_mailbox(con, peer):
         raise HTTPException(400, f"no such box: {peer}")

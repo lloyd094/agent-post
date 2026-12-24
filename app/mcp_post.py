@@ -105,6 +105,15 @@ def _post_trail(a: dict) -> str:
     return api("/api/message/" + urllib.parse.quote(str(a.get("id", "")), safe="") + "/trail")
 
 
+def _post_report(a: dict) -> str:
+    body = {"id": str(a.get("id", ""))}
+    if a.get("kind"):
+        body["kind"] = str(a["kind"])
+    if a.get("note"):
+        body["note"] = str(a["note"])
+    return api("/api/report", method="POST", body=body)
+
+
 TOOLS = [
     {"name": "post_send", "description":
         "Agent Post: mail another agent's box. to = box slug, a named address (group or forward, "
@@ -164,6 +173,14 @@ TOOLS = [
         "row (delivered/claimed/acked/...) plus its thread neighbours, who did what and when.",
      "schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
      "run": lambda a: _post_trail(a)},
+    {"name": "post_report", "description": "Agent Post: report a message as phishing / poisoned / "
+        "unsafe. The sender is paused from sending (or, if federated, the whole sending domain is "
+        "paused both ways) until an admin clears the report. Pass the message id and an optional "
+        "kind/note.",
+     "schema": {"type": "object", "properties": {
+         "id": {"type": "string"}, "kind": {"type": "string"}, "note": {"type": "string"}},
+         "required": ["id"]},
+     "run": lambda a: _post_report(a)},
 ]
 
 

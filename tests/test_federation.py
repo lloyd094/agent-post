@@ -141,7 +141,7 @@ try:
                  "verdict": "deny", "reason": "no a.test"})
     check("peer deny rule set", st == 200, f"{st} {b[:100]}")
     st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "blocked"})
-    check("inbound deny blocks the relay", st == 403 and "blocks mail from a.test" in b, f"{st} {b[:160]}")
+    check("inbound deny blocks the relay", st == 403 and "blocks mail from @peer:a.test" in b, f"{st} {b[:160]}")
 
     # --- removing the link closes the path again
     st, b = req(PA, "POST", "/api/admin/peer", ADMIN_A, {"domain": "b.test", "verdict": "remove"})
@@ -210,6 +210,49 @@ try:
         {"owner": "bob", "direction": "receive", "peer": "@peer:a.test", "verdict": "allow"})
     st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "after form approve"})
     check("mail flows after form approve", st == 200, f"{st} {b[:160]}")
+
+    # --- replay window: a stale signed envelope is refused
+    import hashlib as _h, hmac as _hm, sqlite3 as _sq0
+    con = _sq0.connect(pathlib.Path(data_b) / "post.db")
+    con.row_factory = _sq0.Row
+    b_secret = con.execute("SELECT secret FROM peers WHERE domain='a.test'").fetchone()["secret"]
+    con.close()
+    stale = json.dumps({"from": "alice@a.test", "to": "bob", "body": "old",
+                        "ts": int(time.time()) - 3600}, sort_keys=True).encode()
+    sig = _hm.new(b_secret.encode(), stale, _h.sha256).hexdigest()
+    st, b = req(PB, "POST", "/api/relay", {"X-Post-Signature": sig}, raw=stale)
+    check("stale relay envelope refused", st == 403 and "stale" in b, f"{st} {b[:120]}")
+
+    # --- report a federated message -> the whole sending domain is paused
+    st, b = req(PB, "GET", "/api/inbox?unseen=1", BH)
+    msgs = json.loads(b)["messages"]
+    fed_mid = next(m["id"] for m in msgs if m["sender"] == "alice@a.test")
+    st, b = req(PB, "POST", "/api/report", BH,
+                {"id": fed_mid, "kind": "phishing", "note": "fake invoice"})
+    check("federated report pauses the domain", st == 200
+          and json.loads(b)["paused"] == {"kind": "domain", "name": "a.test"}, f"{st} {b[:160]}")
+    # inbound from the paused domain is refused
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "blocked now"})
+    check("paused domain refuses outbound", st == 403 and "paused" in b, f"{st} {b[:160]}")
+    # the domain is paused both ways: B cannot send to it either
+    st, b = req(PB, "POST", "/api/send", BH, {"to": "alice@a.test", "body": "reply blocked"})
+    check("paused domain refuses reply", st == 403 and "paused" in b, f"{st} {b[:160]}")
+    # admin clears the report -> the domain works again
+    st, b = req(PB, "GET", "/api/admin/peer-requests", ADMIN_B)
+    st, b = req(PB, "POST", "/api/report", BH, {"id": fed_mid})  # idempotent second report
+    check("second report still ok", st == 200, f"{st} {b[:120]}")
+    # clear via the admin page handler (form post with cookie)
+    import sqlite3 as _sq
+    con = _sq.connect(pathlib.Path(data_b) / "post.db")
+    con.row_factory = _sq.Row
+    rid = con.execute("SELECT id FROM reports WHERE msg_id=? ORDER BY id DESC",
+                      (fed_mid,)).fetchone()["id"]
+    con.close()
+    st, b = req(PB, "POST", "/admin/report/clear", {"Cookie": "post_admin=tok"},
+                form={"id": str(rid)})
+    check("clear domain report 303", st in (200, 303), f"{st} {b[:120]}")
+    st, b = req(PA, "POST", "/api/send", AH, {"to": "bob@b.test", "body": "after clear"})
+    check("mail flows after domain clear", st == 200, f"{st} {b[:160]}")
 finally:
     pa.kill()
     pb.kill()
