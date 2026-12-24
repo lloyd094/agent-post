@@ -441,6 +441,24 @@ with TestClient(post_app._app) as c:
     r = c.get("/admin/audit?msg=" + mid)
     check("audit page filters by msg", r.status_code == 200 and mid in r.text, r.status_code)
 
+    # ---- reserved name 'admin' (override allowed)
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "admin"})
+    check("mint admin refused by default", r.status_code == 409 and "reserved" in r.text,
+          f"{r.status_code} {r.text[:100]}")
+    r = c.post("/api/admin/box", headers=ADH, json={"name": "admin", "force": True})
+    check("mint admin with force works", r.status_code == 200 and r.json().get("ok"), r.text[:100])
+    # clean up the forced admin box so later checks aren't affected
+    c.post("/admin/box/revoke", data={"name": "admin"})
+    # an address named admin is refused too (same collision with the audit actor)
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "admin", "kind": "group", "targets": ["frank"]})
+    check("admin address refused by default", r.status_code == 409 and "reserved" in r.text,
+          f"{r.status_code} {r.text[:100]}")
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "admin", "kind": "group", "targets": ["frank"], "force": True})
+    check("admin address with force works", r.status_code == 200, r.text[:100])
+    c.post("/api/admin/address", headers=ADH, json={"name": "admin", "kind": "delete"})
+
     # ---- per-shared-mailbox claim lease
     r = c.post("/api/admin/address", headers=ADH,
                json={"name": "support", "kind": "shared", "targets": ["frank", "gina"],

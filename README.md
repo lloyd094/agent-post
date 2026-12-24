@@ -70,6 +70,10 @@ exposing which agent actually reads it.
   **no key**: nobody logs in as `sales`; access is membership only.
 - Route rules still apply per **leaf box**: if one member blocks the sender,
   that member is skipped and reported in `bounced[]`; the others still get it.
+- The name `admin` is **reserved** (it is the admin seat's audit actor label —
+  a box or address called `admin` makes audit rows ambiguous). Minting one is
+  refused with 409 unless you pass `force: true` on the API, tick **override
+  reserved** on the Boxes mint form, or set `POST_RESERVED_OVERRIDE=1`.
 - Manage on the admin **Addresses** page, or
   `POST /api/admin/address {"name":"agents","kind":"group","targets":["atlas","rook"]}`
   (`kind:"delete"` removes it). Address names may not shadow a box name.

@@ -57,6 +57,10 @@ PORT = int(os.environ.get("POST_PORT", "8760"))
 POST_TOKEN = os.environ.get("POST_TOKEN", "")
 POST_COOKIE = os.environ.get("POST_COOKIE", "post_admin")
 ADMIN_ACTOR = os.environ.get("POST_ADMIN_ACTOR", "admin")
+# Names that collide with the admin seat's audit label; minting them is refused
+# unless the caller passes force=1 (POST_RESERVED_OVERRIDE=1 also allows it).
+RESERVED_NAMES = {"admin"}
+POST_RESERVED_OVERRIDE = os.environ.get("POST_RESERVED_OVERRIDE", "") == "1"
 POST_DOMAIN = os.environ.get("POST_DOMAIN", "").strip().lower()
 POST_MODE = os.environ.get("POST_MODE", "allow")
 RESIDENTS = [s.strip() for s in os.environ.get("RESIDENTS", "").split(",") if s.strip()]
@@ -195,6 +199,17 @@ def _write_keys(new: dict) -> None:
         KEYS_FILE.chmod(0o600)
     except OSError:
         pass
+
+
+def _check_reserved(name: str, force: bool = False) -> None:
+    """Refuse a name that collides with the admin seat's audit label.
+
+    `admin` would make audit rows ambiguous (actor=admin could be the seat or
+    the box). Override with force=1 on the API or POST_RESERVED_OVERRIDE=1.
+    """
+    if name in RESERVED_NAMES and not force and not POST_RESERVED_OVERRIDE:
+        raise HTTPException(409, f"{name} is reserved for the admin seat "
+                                 "(pass force=1 to override)")
 
 
 def _mint(con: sqlite3.Connection, name: str, host: str = "", public: int = 0) -> str:
@@ -1098,7 +1113,10 @@ closed boxes answer 404 at /api/intake, as if nothing is there.</span>
 <form method="post" action="/admin/box/mint">
 name <input name="name" required pattern="[a-z0-9_-]+" placeholder="slug">
 host <input name="host" placeholder="hostname / …">
-<button class="pri">mint</button></form></div>
+<label class="muted"><input type="checkbox" name="force" value="1"> override reserved</label>
+<button class="pri">mint</button></form>
+<div class="muted">The name <code>admin</code> is reserved for the admin seat (it is the audit
+actor label). Tick override to mint it anyway.</div></div>
 """, "boxes")
 
 
@@ -1110,6 +1128,7 @@ async def admin_mint(request: Request):
     host = str(form.get("host", "")).strip()[:40]
     if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
         raise HTTPException(400, "name must be a slug (a-z0-9_-)")
+    _check_reserved(name, force=str(form.get("force", "")) in ("1", "true", "on"))
     con = db()
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         con.close()
@@ -1397,11 +1416,13 @@ async def admin_peer_remove(request: Request):
 
 # ---------- admin: named addresses (group / forward) ----------
 
-def _validate_address(con: sqlite3.Connection, name: str, kind: str) -> None:
+def _validate_address(con: sqlite3.Connection, name: str, kind: str,
+                      force: bool = False) -> None:
     if not ADDR_SLUG.fullmatch(name):
         raise HTTPException(400, "address name must be a slug (a-z0-9_-)")
     if kind not in ADDR_KINDS:
         raise HTTPException(400, "kind must be group, forward or shared")
+    _check_reserved(name, force=force)
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         raise HTTPException(409, f"{name} is already a box")
 
@@ -1488,7 +1509,7 @@ async def admin_address_new(request: Request):
     note = str(form.get("note", "")).strip()[:120]
     targets = [t for t in str(form.get("targets", "")).split(",") if t.strip()]
     con = db()
-    _validate_address(con, name, kind)
+    _validate_address(con, name, kind, force=str(form.get("force", "")) in ("1", "true", "on"))
     con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES(?,?,?,?,0)",
                 (name, kind, note, now()))
     try:
@@ -1593,7 +1614,7 @@ async def api_admin_address(request: Request, x_post_token: str = Header(default
         con.execute("UPDATE addresses SET kind=?, note=?, public=? WHERE name=?",
                     (kind, str(data.get("note", ""))[:120], 1 if data.get("public") else 0, name))
     else:
-        _validate_address(con, name, kind)
+        _validate_address(con, name, kind, force=bool(data.get("force")))
         con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES(?,?,?,?,?)",
                     (name, kind, str(data.get("note", ""))[:120], now(),
                      1 if data.get("public") else 0))
@@ -1793,6 +1814,7 @@ async def api_admin_box(request: Request, x_post_token: str = Header(default="")
     name = str(data.get("name", "")).strip().lower()
     if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
         raise HTTPException(400, "name must be a slug")
+    _check_reserved(name, force=bool(data.get("force")))
     con = db()
     if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
         con.close()
