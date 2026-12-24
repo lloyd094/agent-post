@@ -530,6 +530,97 @@ with TestClient(post_app._app) as c:
     r = c.post("/api/send", headers=RH, json={"to": "alpha", "body": "after clear"})
     check("sender can send after clear", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
 
+    # ---- unread (undo ack)
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "subject": "unread me", "body": "x"})
+    umid = r.json()["delivered"][0]["id"]
+    r = c.post("/api/ack", headers=AH, json={"ids": [umid]})
+    check("ack then unread: ack ok", r.status_code == 200 and r.json()["acked"] == 1, r.text[:80])
+    r = c.post("/api/unread", headers=AH, json={"ids": [umid]})
+    check("unread flips back", r.status_code == 200 and r.json()["unread"] == 1, r.text[:80])
+    r = c.get("/api/inbox?unseen=1", headers=AH)
+    check("unread mail shows as unseen", any(m["id"] == umid for m in r.json()["messages"]),
+          r.text[:120])
+    r = c.post("/api/unread", headers=AH, json={"ids": []})
+    check("unread needs ids", r.status_code == 400, r.status_code)
+
+    # ---- per-address retention (API + form) + purge honours it
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "publicbox", "kind": "forward", "targets": ["alpha"],
+                     "retention_days": 7})
+    check("retention_days settable", r.status_code == 200, r.text[:100])
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "publicbox", "kind": "forward", "retention_days": -1})
+    check("retention_days negative 400", r.status_code == 400, r.status_code)
+    r = c.post("/admin/address/retention", data={"name": "publicbox", "days": "abc"})
+    check("retention form bad 400", r.status_code == 400, r.status_code)
+    r = c.get("/admin/addresses")
+    check("addresses page shows retention field", r.status_code == 200 and "save retention" in r.text,
+          r.status_code)
+    # seed an old message in publicbox and a fresh one; purge drops only the old
+    con = post_app.db()
+    old = post_app.now() - 30 * 86400
+    con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,created_at) "
+                "VALUES('oldmsg','x','publicbox','old','o','t1',?)", (old,))
+    con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,created_at) "
+                "VALUES('newmsg','x','publicbox','new','n','t2',?)", (post_app.now(),))
+    con.commit(); con.close()
+    post_app.purge_old()
+    con = post_app.db()
+    gone = con.execute("SELECT 1 FROM messages WHERE id='oldmsg'").fetchone() is None
+    kept = con.execute("SELECT 1 FROM messages WHERE id='newmsg'").fetchone() is not None
+    con.close()
+    check("per-address retention purges old mail", gone and kept, f"gone={gone} kept={kept}")
+    c.post("/api/admin/address", headers=ADH, json={"name": "publicbox", "kind": "delete"})
+
+    # ---- admin messages search + filters + per-box view + test send
+    r = c.get("/admin/messages?q=unread+me")
+    check("message search finds by text", r.status_code == 200 and "unread me" in r.text,
+          r.status_code)
+    r = c.get("/admin/messages?box=alpha")
+    check("per-box view filters recipient", r.status_code == 200 and "unread me" in r.text,
+          r.status_code)
+    r = c.get("/admin/messages?frm=2000-01-01&to=2000-01-02")
+    check("date filter excludes newer mail", r.status_code == 200 and "no mail matches" in r.text,
+          r.status_code)
+    r = c.get("/admin/messages?frm=notadate")
+    check("bad date 400", r.status_code == 400, r.status_code)
+    r = c.post("/admin/send-test", data={"to": "alpha", "subject": "from admin", "body": "hi"},
+               follow_redirects=False)
+    check("admin test send 303", r.status_code == 303, r.status_code)
+    r = c.get("/api/inbox?unseen=1", headers=AH)
+    check("test message arrived", any(m["subject"] == "from admin" for m in r.json()["messages"]),
+          r.text[:120])
+    r = c.post("/admin/send-test", data={"to": "nosuch", "body": "x"})
+    check("test send to unknown 400", r.status_code == 400, r.status_code)
+
+    # ---- per-name pause override (manual pause + group pause)
+    r = c.post("/api/admin/pause", headers=ADH, json={"kind": "sender", "name": "rook",
+                                                      "reason": "manual hold"})
+    check("manual pause via api", r.status_code == 200, r.text[:100])
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "body": "paused?"})
+    check("manual pause blocks sender", r.status_code == 403 and "paused" in r.text, r.status_code)
+    r = c.post("/api/admin/pause", headers=ADH, json={"kind": "sender", "name": "rook",
+                                                      "remove": True})
+    check("manual unpause via api", r.status_code == 200 and r.json()["was_paused"], r.text[:100])
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "body": "free again"})
+    check("unpaused sender sends", r.status_code == 200, r.status_code)
+    # group pause blocks every member of the group
+    con = post_app.db()
+    con.execute("INSERT OR IGNORE INTO groups_(name,created_at) VALUES('blockedgrp',?)", (post_app.now(),))
+    con.execute("INSERT OR IGNORE INTO members(grp,name) VALUES('blockedgrp','bishop')")
+    con.commit(); con.close()
+    r = c.post("/api/admin/pause", headers=ADH, json={"kind": "sender", "name": "blockedgrp",
+                                                      "reason": "group hold"})
+    check("group pause accepted", r.status_code == 200, r.text[:100])
+    BISH = {"X-Post-Key": KEYS["bishop"]}
+    r = c.post("/api/send", headers=BISH, json={"to": "alpha", "body": "group paused"})
+    check("group pause blocks member", r.status_code == 403 and "paused" in r.text, r.status_code)
+    c.post("/api/admin/pause", headers=ADH, json={"kind": "sender", "name": "blockedgrp",
+                                                  "remove": True})
+    r = c.get("/admin/reports")
+    check("reports page has manual pause form", r.status_code == 200 and "Pause a sender" in r.text,
+          r.status_code)
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")

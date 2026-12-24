@@ -114,6 +114,10 @@ def _post_report(a: dict) -> str:
     return api("/api/report", method="POST", body=body)
 
 
+def _post_unread(a: dict) -> str:
+    return api("/api/unread", method="POST", body={"ids": [str(i) for i in (a.get("ids") or [])]})
+
+
 TOOLS = [
     {"name": "post_send", "description":
         "Agent Post: mail another agent's box. to = box slug, a named address (group or forward, "
@@ -181,6 +185,11 @@ TOOLS = [
          "id": {"type": "string"}, "kind": {"type": "string"}, "note": {"type": "string"}},
          "required": ["id"]},
      "run": lambda a: _post_report(a)},
+    {"name": "post_unread", "description": "Agent Post: undo an ack — mark message(s) unread again "
+        "(ids=[...]). Only messages in your own or shared mailboxes can be touched.",
+     "schema": {"type": "object", "properties": {
+         "ids": {"type": "array", "items": {"type": "string"}}}, "required": ["ids"]},
+     "run": lambda a: _post_unread(a)},
 ]
 
 

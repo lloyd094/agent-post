@@ -136,7 +136,8 @@ CREATE TABLE IF NOT EXISTS peer_requests(
 CREATE TABLE IF NOT EXISTS addresses(
   name TEXT PRIMARY KEY,
   kind TEXT NOT NULL CHECK(kind IN ('group','forward','shared')),
-  note TEXT DEFAULT '', created_at INTEGER, claim_ttl INTEGER DEFAULT 1800);
+  note TEXT DEFAULT '', created_at INTEGER, claim_ttl INTEGER DEFAULT 1800,
+  retention_days INTEGER);
 CREATE TABLE IF NOT EXISTS addr_targets(
   address TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(address, target));
 CREATE TABLE IF NOT EXISTS reports(
@@ -196,6 +197,8 @@ def init_db() -> None:
     acols2 = {r["name"] for r in con.execute("PRAGMA table_info(addresses)")}
     if "claim_ttl" not in acols2:
         con.execute("ALTER TABLE addresses ADD COLUMN claim_ttl INTEGER DEFAULT 1800")
+    if "retention_days" not in acols2:
+        con.execute("ALTER TABLE addresses ADD COLUMN retention_days INTEGER")
     # audit: link rows to a message so a trail can be followed
     aucols = {r["name"] for r in con.execute("PRAGMA table_info(audit)")}
     if "msg_id" not in aucols:
@@ -288,7 +291,8 @@ def _rule_matches(peer: str, sender: str) -> bool:
 
 
 def _paused(con: sqlite3.Connection, sender: str) -> sqlite3.Row | None:
-    """The pause row that blocks this sender (exact sender, or its domain), if any."""
+    """The pause row that blocks this sender (exact sender, its domain, or a
+    group the sender belongs to), if any."""
     box, domain = split_address(sender)
     row = con.execute("SELECT * FROM pauses WHERE kind='sender' AND name=?",
                       (sender,)).fetchone()
@@ -299,11 +303,11 @@ def _paused(con: sqlite3.Connection, sender: str) -> sqlite3.Row | None:
                           (domain,)).fetchone()
         if row:
             return row
-        # federated senders are 'box@domain'; a local box is bare
-        row = con.execute("SELECT * FROM pauses WHERE kind='sender' AND name=?",
-                          (sender,)).fetchone()
-        return row
-    return None
+    # a pause named for a group blocks every member of that group
+    row = con.execute(
+        "SELECT p.* FROM pauses p JOIN members m ON m.grp=p.name "
+        "WHERE p.kind='sender' AND m.name=?", (sender,)).fetchone()
+    return row
 
 
 def _pause(con: sqlite3.Connection, kind: str, name: str, reason: str,
@@ -574,10 +578,21 @@ async def _retention_loop() -> None:
 
 
 def purge_old() -> None:
-    cut = now() - RETENTION_DAYS * 86400
+    """Delete mail + audit older than retention. A shared address may carry its
+    own `retention_days` (e.g. a public intake box that dies faster); rows for
+    that mailbox use its cut, everything else uses RETENTION_DAYS."""
+    t = now()
     con = db()
-    con.execute("DELETE FROM messages WHERE created_at < ?", (cut,))
-    con.execute("DELETE FROM audit WHERE at < ?", (cut,))
+    per = {r["name"]: int(r["retention_days"]) for r in con.execute(
+        "SELECT name, retention_days FROM addresses WHERE retention_days IS NOT NULL")}
+    for name, days in per.items():
+        con.execute("DELETE FROM messages WHERE recipient=? AND created_at < ?",
+                    (name, t - days * 86400))
+    names = list(per) or [""]
+    marks = ",".join("?" for _ in names)
+    con.execute(f"DELETE FROM messages WHERE recipient NOT IN ({marks}) AND created_at < ?",
+                (*names, t - RETENTION_DAYS * 86400))
+    con.execute("DELETE FROM audit WHERE at < ?", (t - RETENTION_DAYS * 86400,))
     con.commit()
     con.close()
 
@@ -994,6 +1009,32 @@ def _acked(con: sqlite3.Connection, boxes: list, ids: list, t: int):
         f"AND id IN ({marks})", (t, *boxes, *ids))
 
 
+@_app.post("/api/unread")
+async def api_unread(request: Request, x_post_key: str = Header(default="")):
+    """Undo an ack: mark message(s) unread again ({ids:[..]}). Same membership
+    rules as ack; only messages in your own/shared mailboxes can be touched."""
+    me = _auth_agent(request, x_post_key)
+    data = await _json_object(request)
+    ids = data.get("ids")
+    if ids is not None and not isinstance(ids, list):
+        raise HTTPException(400, "ids must be a list of message ids")
+    ids = [str(i) for i in (ids or [])]
+    if not ids:
+        raise HTTPException(400, "ids required")
+    con = db()
+    boxes = mailboxes_for(con, me)
+    marks = ", ".join("?" for _ in ids)
+    owners = ", ".join("?" for _ in boxes)
+    cur = con.execute(
+        f"UPDATE messages SET acked_at=NULL WHERE recipient IN ({owners}) "
+        f"AND acked_at IS NOT NULL AND id IN ({marks})", (*boxes, *ids))
+    for mid in ids:
+        audit(con, me, "", "", "unread", "", msg_id=mid)
+    con.commit()
+    con.close()
+    return {"ok": True, "unread": cur.rowcount}
+
+
 @_app.get("/api/sent")
 def api_sent(limit: int = 100, x_post_key: str = Header(default="")):
     """Mail you sent (your box only — same key, the other half of the story)."""
@@ -1242,7 +1283,15 @@ if federated) is paused until cleared. Clearing a report lifts the pause it set.
 <table><tr><th>status</th><th>when</th><th>reporter</th><th>sender</th><th>kind</th>
 <th>note</th><th>action</th><th></th></tr>{rrows}</table></div>
 <div class="card"><b>Paused senders / domains</b>
-<table><tr><th>kind</th><th>name</th><th>reason</th><th>since</th><th></th></tr>{prows}</table></div>""",
+<table><tr><th>kind</th><th>name</th><th>reason</th><th>since</th><th></th></tr>{prows}</table></div>
+<div class="card"><b>Pause a sender / domain by name</b>
+<div class="muted">Manual hold (override for names no report created — a box, a group, a domain).
+A group pause blocks every member.</div>
+<form method="post" action="/admin/pause/add">
+kind <select name="kind"><option>sender</option><option>domain</option></select>
+name <input name="name" required placeholder="rook | sales | a.test">
+reason <input name="reason" placeholder="why (audited)">
+<button class="pri">pause</button></form></div>""",
                  "reports")
 
 
@@ -1267,6 +1316,52 @@ async def admin_report_clear(request: Request):
     con.execute("DELETE FROM pauses WHERE kind=? AND name=? AND report_id=?",
                 (pk, pname, rid))
     audit(con, ADMIN_ACTOR, r["sender"], "", "changed", f"report #{rid} cleared")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/reports", 303)
+
+
+@_app.post("/api/admin/pause")
+async def api_admin_pause(request: Request, x_post_token: str = Header(default="")):
+    """Admin: manually pause (or unpause) a sender or domain by name.
+
+    Body: {kind:"sender"|"domain", name, reason?, remove?}. This is the override
+    for names no report created — e.g. pause a whole box, a group, or a domain
+    by hand. `remove:true` lifts it.
+    """
+    if not _token_eq(x_post_token, POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    data = await _json_object(request)
+    kind = str(data.get("kind", "")).strip()
+    name = str(data.get("name", "")).strip().lower()
+    if kind not in ("sender", "domain") or not name:
+        raise HTTPException(400, "kind must be sender|domain and name required")
+    con = db()
+    if data.get("remove"):
+        ok = _unpause(con, kind, name)
+        audit(con, ADMIN_ACTOR, name, "", "changed", f"pause lifted via api ({kind})")
+        con.commit()
+        con.close()
+        return {"ok": True, "removed": name, "was_paused": ok}
+    _pause(con, kind, name, str(data.get("reason", "manual pause"))[:200], 0)
+    audit(con, ADMIN_ACTOR, name, "", "changed", f"paused via api ({kind})")
+    con.commit()
+    con.close()
+    return {"ok": True, "paused": {"kind": kind, "name": name}}
+
+
+@_app.post("/admin/pause/add")
+async def admin_pause_add(request: Request):
+    admin_api(request)
+    form = await request.form()
+    kind = str(form.get("kind", "")).strip()
+    name = str(form.get("name", "")).strip().lower()
+    reason = str(form.get("reason", "")).strip()[:200] or "manual pause"
+    if kind not in ("sender", "domain") or not name:
+        raise HTTPException(400, "kind and name required")
+    con = db()
+    _pause(con, kind, name, reason, 0)
+    audit(con, ADMIN_ACTOR, name, "", "changed", f"paused ({kind}): {reason}")
     con.commit()
     con.close()
     return RedirectResponse("/admin/reports", 303)
@@ -1355,7 +1450,8 @@ def admin_home(request: Request, auth: str = ""):
         + (" " + " ".join(f"<span class='pill ok'>shared: {esc(s)}</span>" for s in b["shares"])
            if b["shares"] else "")
         + "</td>"
-        f"<td>{b['unseen']}</td><td class='muted'>{disp(b['created_at'])}</td>"
+        f"<td><a href='/admin/messages?box={esc(b['name'])}'>{b['unseen']}</a></td>"
+        f"<td class='muted'>{disp(b['created_at'])}</td>"
         f"<td><form method='post' action='/admin/box/public' style='display:inline'>"
         f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
         f"<input type='hidden' name='public' value='{'0' if b.get('public') else '1'}'>"
@@ -1737,6 +1833,7 @@ def admin_addresses(request: Request, auth: str = ""):
         + f" <span class='muted'>{esc(a['note'])}</span><br>"
         + " ".join(f"<code>{esc(t)}</code>" for t in a["targets"])
         + f"""{'<form method="post" action="/admin/address/ttl" style="margin-top:4px">lease <input name="ttl" value="' + str(a.get('claim_ttl') or 1800) + '" size="6"> sec <button>save lease</button><span class="muted"> (claim reopens after this long; shared only)</span></form>' if a['kind']=='shared' else ''}
+<form method="post" action="/admin/address/retention" style="margin-top:4px">retention <input name="days" value="{esc(a.get('retention_days') or '')}" size="5" placeholder="{RETENTION_DAYS}"> days <button>save retention</button><span class="muted"> (blank = global {RETENTION_DAYS}d)</span></form>
 <form method='post' action='/admin/address/targets' style='margin-top:4px'>
 <input type='hidden' name='name' value='{esc(a['name'])}'>
 targets <input name='targets' value='{esc(','.join(a['targets']))}' size='40'>
@@ -1827,6 +1924,36 @@ async def admin_address_ttl(request: Request):
     return RedirectResponse("/admin/addresses", 303)
 
 
+@_app.post("/admin/address/retention")
+async def admin_address_retention(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    raw = str(form.get("days", "")).strip()
+    con = db()
+    if not address_by_name(con, name):
+        con.close()
+        raise HTTPException(404, f"no such address: {name}")
+    if raw == "":
+        con.execute("UPDATE addresses SET retention_days=NULL WHERE name=?", (name,))
+        msg = "retention set to global default"
+    else:
+        try:
+            days = int(raw)
+        except ValueError:
+            con.close()
+            raise HTTPException(400, "retention must be a number of days")
+        if days < 1 or days > 3650:
+            con.close()
+            raise HTTPException(400, "retention must be 1..3650 days")
+        con.execute("UPDATE addresses SET retention_days=? WHERE name=?", (days, name))
+        msg = f"retention set to {days}d"
+    audit(con, ADMIN_ACTOR, name, "", "changed", msg)
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/addresses", 303)
+
+
 @_app.post("/admin/address/public")
 async def admin_address_public(request: Request):
     admin_api(request)
@@ -1891,6 +2018,17 @@ async def api_admin_address(request: Request, x_post_token: str = Header(default
             con.close()
             raise HTTPException(400, "claim_ttl must be 1..604800 seconds")
         con.execute("UPDATE addresses SET claim_ttl=? WHERE name=?", (ttl, name))
+    if data.get("retention_days") is not None:
+        try:
+            rd = int(data["retention_days"])
+        except (TypeError, ValueError):
+            con.close()
+            raise HTTPException(400, "retention_days must be a number of days")
+        if rd < 0 or rd > 3650:
+            con.close()
+            raise HTTPException(400, "retention_days must be 0..3650 (0 = use global)")
+        con.execute("UPDATE addresses SET retention_days=? WHERE name=?",
+                    (rd or None, name))
     targets = data.get("targets")
     if targets is not None:
         if not isinstance(targets, list):
@@ -2021,8 +2159,43 @@ def admin_audit(request: Request, verdict: str = "", actor: str = "", msg: str =
                  "audit")
 
 
+@_app.post("/admin/send-test")
+async def admin_send_test(request: Request):
+    """Admin: drop a test message into a box (as the admin seat). Audited."""
+    admin_api(request)
+    form = await request.form()
+    to = str(form.get("to", "")).strip().lower()
+    body = str(form.get("body", "")).strip()
+    subject = str(form.get("subject", "")).strip()[:SUBJECT_MAX] or "(admin test)"
+    if not to or not body:
+        raise HTTPException(400, "to and body required")
+    con = db()
+    if not con.execute("SELECT 1 FROM agents WHERE name=?", (to,)).fetchone() \
+            and not address_by_name(con, to):
+        con.close()
+        raise HTTPException(400, f"no such box or address: {to}")
+    try:
+        leaves = _resolve_recipients(con, to)
+    except ValueError as e:
+        con.close()
+        raise HTTPException(400, str(e))
+    tid = uuid.uuid4().hex[:12]
+    for leaf in leaves:
+        mid = uuid.uuid4().hex[:12]
+        con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                    "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                    (mid, ADMIN_ACTOR, leaf, subject, body, tid, "", now()))
+        audit(con, ADMIN_ACTOR, ADMIN_ACTOR, leaf, "allow", f"{subject} (admin test)",
+              msg_id=mid)
+    con.commit()
+    con.close()
+    return RedirectResponse(f"/admin/messages?box={to}", 303)
+
+
 @_app.get("/admin/messages")
-def admin_messages(request: Request, thread: str = "", sender: str = "", auth: str = ""):
+def admin_messages(request: Request, thread: str = "", sender: str = "",
+                   box: str = "", q: str = "", frm: str = "", to: str = "",
+                   auth: str = ""):
     ok, resp = admin_gate(request, auth)
     if resp is not None or not ok:
         return resp if resp is not None else ok
@@ -2047,24 +2220,59 @@ def admin_messages(request: Request, thread: str = "", sender: str = "", auth: s
             f"<a class='muted' href='/admin/audit?msg={esc(m['id'])}'>trail</a></div>"
             for m in msgs)
         return _html(f"thread {thread}", f"<a href='/admin/messages'>← index</a>{body}", "mail")
-    where, args = "1=1", []
+    # list lane: filters (sender exact, box = recipient, frm = date from, to = date to)
+    # + free-text q over subject/body/sender/recipient. Dates are YYYY-MM-DD (UTC-ish local).
+    where, args = ["1=1"], []
     if sender:
-        where, args = "sender=?", [sender.lower()]
+        where.append("sender=?"); args.append(sender.lower())
+    if box:
+        where.append("recipient=?"); args.append(box.lower())
+    for label, val, op in (("frm", frm, ">="), ("to", to, "<=")):
+        if val:
+            try:
+                ts = int(time.mktime(time.strptime(val, "%Y-%m-%d")))
+            except ValueError:
+                con.close()
+                raise HTTPException(400, "dates must be YYYY-MM-DD")
+            where.append(f"created_at {op} ?")
+            args.append(ts + (86400 - 1 if op == "<=" else 0))
+    if q:
+        like = f"%{q}%"
+        where.append("(subject LIKE ? OR body LIKE ? OR sender LIKE ? OR recipient LIKE ?)")
+        args += [like, like, like, like]
+    w = " AND ".join(where)
     rows = [dict(r) for r in con.execute(
-        f"SELECT thread_id, sender, COUNT(*) n, MIN(created_at) first_at, MAX(created_at) last_at, "
-        f"MAX(subject) subject FROM messages WHERE {where} GROUP BY thread_id "
-        "ORDER BY last_at DESC LIMIT 200", args)]
+        f"SELECT thread_id, sender, recipient, COUNT(*) n, MIN(created_at) first_at, "
+        f"MAX(created_at) last_at, MAX(subject) subject FROM messages WHERE {w} "
+        f"GROUP BY thread_id ORDER BY last_at DESC LIMIT 200", args)]
     con.close()
     trs = "".join(
         f"<tr><td class='muted'>{disp(r['last_at'])}</td><td><b>{esc(r['sender'])}</b></td>"
+        f"<td class='muted'>{esc(r['recipient'])}</td>"
         f"<td>{esc(r['subject'])}</td><td class='muted'>{r['n']}</td>"
         f"<td><a href='/admin/messages?thread={esc(r['thread_id'])}'>read</a></td></tr>"
-        for r in rows) or "<tr><td colspan='5' class='muted'>no mail yet</td></tr>"
-    search = (f'<form method="get" action="/admin/messages">sender <input name="sender" value="{esc(sender)}" size="10">'
-              " <button>filter</button></form>")
-    return _html("Mail", f"<div class='card'>{search}<table><tr><th>last</th><th>sender</th><th>subject</th>"
-                 f"<th>msgs</th><th></th></tr>{trs}</table><div class='muted'>reads are logged as "
-                 f"<code>viewed</code> rows.</div></div>", "mail")
+        for r in rows) or "<tr><td colspan='6' class='muted'>no mail matches</td></tr>"
+    search = (f'<form method="get" action="/admin/messages">'
+              f'sender <input name="sender" value="{esc(sender)}" size="10"> '
+              f'box <input name="box" value="{esc(box)}" size="10"> '
+              f'q <input name="q" value="{esc(q)}" size="16"> '
+              f'from <input name="frm" value="{esc(frm)}" size="10" placeholder="YYYY-MM-DD"> '
+              f'to <input name="to" value="{esc(to)}" size="10" placeholder="YYYY-MM-DD"> '
+              f'<button>filter</button>'
+              + (f' <a href="/admin/messages">clear</a>' if any((sender, box, q, frm, to)) else '')
+              + '</form>')
+    return _html("Mail", f"<div class='card'>{search}<table><tr><th>last</th><th>sender</th>"
+                 f"<th>to</th><th>subject</th><th>msgs</th><th></th></tr>{trs}</table>"
+                 f"<div class='muted'>reads are logged as <code>viewed</code> rows. "
+                 f"box = recipient (also a per-box inbox view).</div></div>"
+                 f"<div class='card'><b>Send a test message</b>"
+                 f"<form method='post' action='/admin/send-test'>"
+                 f"to <input name='to' value='{esc(box)}' placeholder='box or address' size='12'> "
+                 f"subject <input name='subject' placeholder='(admin test)' size='20'> "
+                 f"body <input name='body' placeholder='test' size='24' required> "
+                 f"<button class='pri'>send</button></form>"
+                 f"<div class='muted'>arrives as sender <code>{esc(ADMIN_ACTOR)}</code>, audited "
+                 f"as <code>allow</code>.</div></div>", "mail")
 
 
 # ---------- admin API (rollout scripts) ----------
