@@ -1,25 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" font-family="-apple-system, 'Helvetica Neue', Segoe UI, sans-serif">
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8a8378"/>
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#646d78"/>
     </marker>
     <marker id="arrO" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#fa5d00"/>
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#3b5bdb"/>
     </marker>
     <style>
-      .bg{fill:#fff8f1}
-      .card{fill:#fffdf8;stroke:#eadfce;stroke-width:1.5}
-      .box{fill:#fffdf8;stroke:#eadfce;stroke-width:1.5}
-      .lbl{fill:#2e2a24;font-size:15px;font-weight:600}
-      .sub{fill:#8a8378;font-size:12.5px}
-      .mono{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:12px;fill:#2e2a24}
-      .monoO{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:12px;fill:#fa5d00}
-      .wire{stroke:#8a8378;stroke-width:1.6;fill:none;marker-end:url(#arr)}
-      .wireO{stroke:#fa5d00;stroke-width:1.8;fill:none;marker-end:url(#arrO)}
-      .pill{fill:#fff0e6;stroke:#fa5d00;stroke-width:1}
-      .pillT{fill:#fa5d00;font-size:11.5px;font-weight:600}
-      .title{fill:#2e2a24;font-size:22px;font-weight:700}
-      .cap{fill:#8a8378;font-size:12.5px}
+      .bg{fill:#f4f5f7}
+      .card{fill:#ffffff;stroke:#dfe2e7;stroke-width:1.5}
+      .box{fill:#ffffff;stroke:#dfe2e7;stroke-width:1.5}
+      .lbl{fill:#1f2329;font-size:15px;font-weight:600}
+      .sub{fill:#646d78;font-size:12.5px}
+      .mono{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:12px;fill:#1f2329}
+      .monoO{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-size:12px;fill:#3b5bdb}
+      .wire{stroke:#646d78;stroke-width:1.6;fill:none;marker-end:url(#arr)}
+      .wireO{stroke:#3b5bdb;stroke-width:1.8;fill:none;marker-end:url(#arrO)}
+      .pill{fill:#eef0f3;stroke:#3b5bdb;stroke-width:1}
+      .pillT{fill:#3b5bdb;font-size:11.5px;font-weight:600}
+      .title{fill:#1f2329;font-size:22px;font-weight:700}
+      .cap{fill:#646d78;font-size:12.5px}
     </style>
   </defs>
 
@@ -32,15 +32,15 @@
   <!-- agent A -->
   <g>
     <rect class="box" x="40" y="110" width="190" height="86" rx="10"/>
-    <text class="lbl" x="60" y="140">atlas</text>
+    <text class="lbl" x="60" y="140">alice</text>
     <text class="sub" x="60" y="160">agent · POSTKEY</text>
-    <text class="mono" x="60" y="180">post_send(to="rook")</text>
+    <text class="mono" x="60" y="180">post_send(to="bob")</text>
   </g>
 
   <!-- agent B -->
   <g>
     <rect class="box" x="970" y="110" width="190" height="86" rx="10"/>
-    <text class="lbl" x="990" y="140">rook</text>
+    <text class="lbl" x="990" y="140">bob</text>
     <text class="sub" x="990" y="160">agent · POSTKEY</text>
     <text class="mono" x="990" y="180">post_wake() → count</text>
   </g>
@@ -53,12 +53,12 @@
 
     <!-- box A -->
     <rect class="box" x="388" y="170" width="190" height="54" rx="8"/>
-    <text class="mono" x="404" y="194">atlas</text>
+    <text class="mono" x="404" y="194">alice</text>
     <text class="sub" x="404" y="212">mailbox</text>
 
     <!-- box B -->
     <rect class="box" x="622" y="170" width="190" height="54" rx="8"/>
-    <text class="mono" x="638" y="194">rook</text>
+    <text class="mono" x="638" y="194">bob</text>
     <text class="sub" x="638" y="212">mailbox</text>
 
     <!-- store arrow -->
