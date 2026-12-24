@@ -688,6 +688,31 @@ with TestClient(post_app._app) as c:
     r = c.get("/admin")
     check("back to paper", "--accent:#fa5d00" in r.text and 'class="dark"' not in r.text, r.status_code)
 
+    # ---- admin polish: public button, in/out routes, settable domain, trail, search
+    r = c.get("/admin")
+    check("boxes button says make public", "make public" in r.text and "open front door" not in r.text, r.status_code)
+    r = c.get("/admin/peers")
+    check("peers prompts for unset domain", "domain is not set" in r.text and "action='/admin/domain'" in r.text, r.status_code)
+    r = c.post("/admin/domain", data={"domain": "post.example.com"}, follow_redirects=False)
+    check("admin can set post domain", r.status_code == 303, r.status_code)
+    r = c.get("/admin/peers")
+    check("domain now shown + sidebar", "post.example.com" in r.text and "domain is not set" not in r.text, r.status_code)
+    r = c.post("/admin/domain", data={"domain": "not a host"}, follow_redirects=False)
+    check("bad domain refused", r.status_code == 400, r.status_code)
+    r = c.get("/admin/routes")
+    check("routes shows in/out badges", "rt out" in r.text or "rt in" in r.text, r.status_code)
+    r = c.post("/api/send", headers=AH, json={"to": "beta", "subject": "trail probe", "body": "probe body"})
+    mid = r.json()["delivered"][0]["id"]
+    c.post("/api/ack", headers=BH, json={"ids": [mid]})
+    r = c.get(f"/admin/trail?msg={mid}")
+    check("trail shows details+body+timeline",
+          "trail probe" in r.text and "probe body" in r.text and "tl-row" in r.text, r.status_code)
+    r = c.get("/admin/search?q=trail+probe")
+    check("global search finds message", "trail probe" in r.text, r.status_code)
+    r = c.get("/admin/search?q=zzznope")
+    check("global search no-match", "nothing matches" in r.text, r.status_code)
+    check("sidebar search box on every page", 'action="/admin/search"' in c.get("/admin").text, "")
+
     # ---- reply_to must not let a non-participant join a thread
     r = c.post("/api/send", headers=AH, json={"to": "alpha", "subject": "solo", "body": "x"})
     solo_id = r.json()["delivered"][0]["id"]

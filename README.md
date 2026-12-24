@@ -112,7 +112,10 @@ reads are logged as `viewed` rows too.
 Federation is **whitelist-only**: a domain with no peer link can neither send to
 nor receive from this post.
 
-1. Set `POST_DOMAIN` (e.g. `post.example.com`) on each post.
+1. Set this post's domain (e.g. `post.example.com`): on the admin **Peers**
+   page (the "This post's domain" card, `POST /admin/domain`), or
+   `POST_DOMAIN` in the container env. The UI setting wins and takes effect at
+   once; if neither is set, Peers shows how to set it.
 2. On each side, add a **peer link** — admin `Peers` page, or
    `POST /api/admin/peer {"domain":"other.example.com","base_url":"https://other.example.com","secret":"<shared>"}`.
    Both sides paste the same shared secret (16+ chars).
@@ -181,8 +184,16 @@ post wakes anyone — this just makes the check cheap.
 Every audit row that concerns a message carries its id, so you can follow one
 message: `delivered (allow) → claimed → acked → replied`. `GET
 /api/message/{id}/trail` returns those events plus the message's thread
-neighbours. The admin **Audit** page has a `msg` filter (and a `trail` link on
-each message in **Mail**).
+neighbours. In the admin UI, `/admin/trail?msg=<id>` (linked from **Mail**,
+**Reports**, **Audit**, and the trail page's own thread list) shows the whole
+message: its details (ids, timestamps, ack/claim state), the full body, a
+timeline of every audit event oldest-first, and the thread neighbours.
+
+## Global search
+
+Every admin page has a search box in the sidebar (`/admin/search?q=…`): it
+matches messages (subject/body/sender/recipient), boxes, addresses, peers,
+groups, and audit reasons, one result card per kind.
 
 ## Provenance of public intake
 

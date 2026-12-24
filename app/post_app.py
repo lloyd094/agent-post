@@ -145,6 +145,11 @@ def set_setting(con: sqlite3.Connection, key: str, value: str) -> None:
 def current_theme(con: sqlite3.Connection) -> dict:
     return THEMES.get(get_setting(con, "theme", DEFAULT_THEME), THEMES[DEFAULT_THEME])
 
+
+def post_domain(con: sqlite3.Connection) -> str:
+    """This post's federation domain: the admin-set setting wins, else POST_DOMAIN env."""
+    return (get_setting(con, "post_domain", "") or POST_DOMAIN).strip().lower()
+
 TS_FMT = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -543,9 +548,12 @@ def split_address(addr: str) -> tuple[str, str]:
 
 def peer_for(domain: str) -> sqlite3.Row | None:
     """An allow-verdict peer link for this domain, or None. Whitelist by construction."""
-    if not domain or not POST_DOMAIN or domain == POST_DOMAIN:
+    if not domain:
         return None
     con = db()
+    if not post_domain(con) or domain == post_domain(con):
+        con.close()
+        return None
     row = con.execute("SELECT * FROM peers WHERE domain=? AND verdict='allow'",
                       (domain,)).fetchone()
     con.close()
@@ -587,10 +595,11 @@ def page(title: str, body: str, nav_active: str = "") -> str:
     bar = "".join(
         f'<a class="{"act" if key == nav_active else ""}" href="{href}">{label}</a>'
         for key, label, href in tabs)
-    domain = f'<span class="dom">{esc(POST_DOMAIN)}</span>' if POST_DOMAIN else ""
     con = db()
     t = current_theme(con)
+    dom = post_domain(con)
     con.close()
+    domain = f'<span class="dom">{esc(dom)}</span>' if dom else ""
     v = ";".join(f"--{k}:{t[k]}" for k in (
         "bg", "surface", "line", "line2", "ink", "muted", "nav", "nav_hover", "nav_act",
         "accent", "accent_soft", "btn", "btn_hover", "btn_line", "code", "ok", "ok_bg",
@@ -609,6 +618,7 @@ aside nav{{display:flex;flex-direction:column;gap:2px}}
 aside nav a{{padding:7px 10px;border-radius:8px;color:var(--nav);text-decoration:none;font-size:.9rem}}
 aside nav a:hover{{background:var(--nav_hover)}}
 aside nav a.act{{background:var(--nav_act);color:var(--accent);font-weight:600}}
+.gsearch{{margin:14px 6px 0}} .gsearch input{{width:100%;box-sizing:border-box;font-size:.82rem;padding:5px 8px}}
 main{{flex:1;min-width:0;padding:24px 30px;max-width:980px}}
 h1{{font-size:1.2rem;margin:0 0 4px}}
 .sub{{color:var(--muted);font-size:.85rem;margin:0 0 18px}}
@@ -632,6 +642,17 @@ pre{{white-space:pre-wrap;font-size:.82rem;background:var(--code);border-radius:
 .matrix td{{text-align:center;font-size:.8rem;padding:4px 6px;border:1px solid var(--line2)}}
 .matrix th{{text-align:center}} .matrix th:first-child,.matrix td:first-child{{text-align:left}}
 .matrix .yes{{color:var(--ok);font-weight:600}} .matrix .blocked{{color:var(--no)}}
+.rt{{display:inline-block;padding:1px 6px;border-radius:6px;font-size:.78rem;font-weight:600;white-space:nowrap}}
+.rt.out{{background:var(--ok_bg);color:var(--ok)}}
+.rt.in{{background:var(--nav_act);color:var(--accent)}}
+.rt.blk{{background:var(--no_bg);color:var(--no);text-decoration:line-through}}
+.tl{{position:relative;margin-top:8px;padding-left:6px}}
+.tl-row{{display:flex;gap:10px;padding:0 0 12px 0;position:relative}}
+.tl-row:before{{content:'';position:absolute;left:9px;top:14px;bottom:-2px;width:2px;background:var(--line2)}}
+.tl-row:last-child:before{{display:none}}
+.tl-dot{{flex:0 0 14px;width:14px;height:14px;border-radius:50%;margin-top:3px;z-index:1;border:2px solid var(--surface)}}
+.tl-dot.ok{{background:var(--ok)}} .tl-dot.no{{background:var(--no)}}
+.tl-body{{flex:1;min-width:0}} .tl-head{{font-size:.84rem}} .tl-reason{{color:var(--muted);font-size:.8rem}}
 .mailrow{{display:block;padding:9px 10px;border-bottom:1px solid var(--line2);text-decoration:none;color:inherit;border-radius:8px}}
 .mailrow:hover{{background:var(--nav_hover)}} .mailrow b{{font-weight:600}}
 .unread{{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:6px;vertical-align:middle}}
@@ -639,7 +660,8 @@ pre{{white-space:pre-wrap;font-size:.82rem;background:var(--code);border-radius:
 aside nav{{flex-direction:row;flex-wrap:wrap}}main{{padding:18px}}
 .card{{overflow-x:auto}} table{{min-width:0}} .matrix{{font-size:.72rem}} .matrix th,.matrix td{{padding:3px 4px}}}}
 </style></head><body><div class="shell">
-<aside><div class="brand">📮 agent post</div>{domain}<nav>{bar}</nav></aside>
+<aside><div class="brand">📮 agent post</div>{domain}<nav>{bar}</nav>
+<form class="gsearch" method="get" action="/admin/search"><input name="q" placeholder="search…" aria-label="search" size="12"></form></aside>
 <main><h1>{esc(title)}</h1><div class="sub">store-and-forward mail — the post never wakes anyone; boxes are read.</div>
 {body}</main></div></body></html>"""
 
@@ -807,9 +829,10 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
     bounced: list = list(errors)
     con = db()
     done: set[str] = set()  # leaf boxes already delivered to in this send
+    my_domain = post_domain(con)
     for t in targets:
         box, domain = split_address(t)
-        if domain and domain != POST_DOMAIN:
+        if domain and domain != my_domain:
             # federation: whitelist-only. No peer link = no path.
             peer = peer_for(domain)
             if not peer:
@@ -817,7 +840,7 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
                 audit(con, sender, sender, t, "deny", why)
                 bounced.append({"to": t, "reason": why})
                 continue
-            envelope = {"from": f"{sender}@{POST_DOMAIN}", "to": box, "to_domain": domain,
+            envelope = {"from": f"{sender}@{my_domain}", "to": box, "to_domain": domain,
                         "subject": subject, "body": body, "thread_id": thread_id,
                         "reply_to": reply_to, "ts": now()}
             pause = con.execute("SELECT * FROM pauses WHERE kind='domain' AND name=?",
@@ -881,9 +904,10 @@ async def api_relay(request: Request, x_post_signature: str = Header(default="")
     to_box, to_domain = split_address(str(data.get("to", "")))
     if not sender_domain or not to_box:
         raise HTTPException(400, "relay needs from=box@domain and to=box")
-    if to_domain and to_domain != POST_DOMAIN:
-        raise HTTPException(400, f"not our domain: {to_domain}")
     con = db()
+    if to_domain and to_domain != post_domain(con):
+        con.close()
+        raise HTTPException(400, f"not our domain: {to_domain}")
     peer = con.execute("SELECT * FROM peers WHERE domain=? AND verdict='allow'",
                        (sender_domain,)).fetchone()
     if not peer:
@@ -1440,7 +1464,7 @@ def admin_reports(request: Request, auth: str = ""):
         f"<td>{esc(r['sender'])}</td><td>{esc(r['kind'])}</td>"
         f"<td class='muted'>{esc(r['note'])}</td>"
         f"<td class='muted'>{esc(r['action'])}</td>"
-        f"<td><a href='/admin/audit?msg={esc(r['msg_id'])}'>trail</a>"
+        f"<td><a href='/admin/trail?msg={esc(r['msg_id'])}'>trail</a>"
         + (f"<form method='post' action='/admin/report/clear' style='display:inline'>"
            f"<input type='hidden' name='id' value='{r['id']}'><button>clear</button></form>"
            if r['status'] == 'open' else "")
@@ -1718,7 +1742,7 @@ def admin_home(request: Request, auth: str = ""):
         f"<td><form method='post' action='/admin/box/public' style='display:inline'>"
         f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
         f"<input type='hidden' name='public' value='{'0' if b.get('public') else '1'}'>"
-        f"<button>{'close front door' if b.get('public') else 'open front door'}</button></form>"
+        f"<button>{'make private' if b.get('public') else 'make public'}</button></form>"
         f"<form method='post' action='/admin/box/revoke' style='display:inline'>"
         f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
         f"<button>revoke</button></form>"
@@ -1728,7 +1752,7 @@ def admin_home(request: Request, auth: str = ""):
         f"<button>{'enable' if b.get('disabled') else 'disable'}</button></form></td></tr>"
         for b in boxes)
     return _html("Boxes", f"""
-<div class="card"><b>Boxes</b> <span class="muted">front door = public intake, opt-in:
+<div class="card"><b>Boxes</b> <span class="muted">public = anyone can mail this box at /api/intake, opt-in:
 closed boxes answer 404 at /api/intake, as if nothing is there.</span>
 <table><tr><th>box</th><th>unseen</th><th>since</th><th></th></tr>{rows}</table></div>
 <div class="card"><b>Mint a box</b> <span class="muted">(key is shown once and stored in data/keys.json)</span>
@@ -1841,8 +1865,11 @@ def admin_routes(request: Request, auth: str = ""):
                      f"resolves to these boxes; manage on <a href='/admin/addresses'>Addresses</a>"
                      f"</span><table><tr><th>address</th><th>kind</th><th>targets</th><th>front door</th>"
                      f"<th>note</th></tr>{arows}</table></div>")
-    # effective matrix: cell = send(A→B) and receive(A←B)
-    head = "<tr><th></th>" + "".join(f"<th>{esc(b)}</th>" for b in nodes) + "</tr>"
+    # effective matrix: cell = send(A→B) [out] and receive(A←B) [in]
+    def _cell(ok: bool, icon: str, cls: str) -> str:
+        return f"<span class='rt {'ok' if ok else 'blk'} {cls}'>{icon}{'✓' if ok else '✗'}</span>"
+    head = ("<tr><th></th>" + "".join(f"<th>{esc(b)}</th>" for b in nodes) +
+            "</tr>")
     cells = []
     for a in nodes:
         row = f"<tr><th>{esc(a)}</th>"
@@ -1852,25 +1879,28 @@ def admin_routes(request: Request, auth: str = ""):
                 continue
             s_ok, _ = check_route(a, b_)
             r_ok, _ = check_route(b_, a)
-            row += (f"<td><span class='{'yes' if s_ok else 'blocked'}'>→{'✓' if s_ok else '✗'}</span> "
-                    f"<span class='{'yes' if r_ok else 'blocked'}'>←{'✓' if r_ok else '✗'}</span></td>")
+            row += (f"<td>{_cell(s_ok, '↗', 'out')} {_cell(r_ok, '↘', 'in')}</td>")
         row += "</tr>"
         cells.append(row)
     table = f"<table class='matrix'>{head}{''.join(cells)}</table>"
     rule_rows = "".join(
-        f"<tr><td>{esc(r['owner'])}</td><td>{esc(r['direction'])}</td><td><code>{esc(r['peer'])}</code></td>"
+        f"<tr><td>{esc(r['owner'])}</td>"
+        f"<td><span class='rt {'out' if r['direction']=='send' else 'in'}'>"
+        f"{'↗ out' if r['direction']=='send' else '↘ in'}</span></td>"
+        f"<td><code>{esc(r['peer'])}</code></td>"
         f"<td class='{'ok' if r['verdict']=='allow' else 'no'}'>{esc(r['verdict'])}</td>"
         f"<td class='muted'>{esc(r['reason'])} {disp(r['changed_at'])}</td>"
         f"<td><form method='post' action='/admin/rule/clear'><input type='hidden' name='id' value='{r['id']}'>"
         f"<button>clear</button></form></td></tr>"
         for r in rules) or "<tr><td colspan='6' class='muted'>no rules — global default applies</td></tr>"
-    legend = ("<div class='muted'>→ = A may send to B; ← = A will receive from B. "
-              "✗ = a deny rule (either side) wins. No rules anywhere = "
+    legend = ("<div class='muted'><span class='rt out'>↗ out</span> = A may send to B "
+              "(row → column); <span class='rt in'>↘ in</span> = A will receive from B. "
+              "✗ (struck through) = a deny rule (either side) wins. No rules anywhere = "
               f"<code>POST_MODE={esc(POST_MODE)}</code>.</div>")
     form = """<div class="card"><b>Set a rule</b>
 <form method="post" action="/admin/rule/set">
 owner <input name="owner" required> direction
-<select name="direction"><option>send</option><option>receive</option></select>
+<select name="direction"><option value="send">↗ out (send)</option><option value="receive">↘ in (receive)</option></select>
 peer <input name="peer" required placeholder="name, @group, or *"> verdict
 <select name="verdict"><option>allow</option><option>deny</option></select>
 reason <input name="reason" placeholder="why (audited)">
@@ -2012,13 +2042,49 @@ their base url <input name="base_url" required placeholder="https://post.friend.
 contact <input name="contact" placeholder="admin@our.example">
 note <input name="note" placeholder="why (audited)">
 <button class="pri">send request</button></form></div>"""
-    note = (f"<div class='card'><b>This post's domain</b>: <code>{esc(POST_DOMAIN or '(POST_DOMAIN not set)')}</code>"
-            "<div class='muted'>Outbound mail to <code>box@domain</code> uses a link below. Inbound "
-            "mail from a linked domain needs a receive rule <code>@peer:domain</code> on the box "
-            "(default: allowed once linked).</div></div>")
+    con = db()
+    dom = post_domain(con)
+    con.close()
+    if dom:
+        note = (f"<div class='card'><b>This post's domain</b>: <code>{esc(dom)}</code>"
+                "<div class='muted'>Outbound mail to <code>box@domain</code> uses a link below. Inbound "
+                "mail from a linked domain needs a receive rule <code>@peer:domain</code> on the box "
+                "(default: allowed once linked).</div>"
+                "<details style='margin-top:6px'><summary class='muted'>change</summary>"
+                "<form method='post' action='/admin/domain'>"
+                f"<input name='domain' value='{esc(dom)}' size='28' required> "
+                "<button>save</button></form></details></div>")
+    else:
+        note = ("<div class='card'><b>This post's domain is not set</b>"
+                "<div class='muted'>Federation needs a domain for this post (e.g. "
+                "<code>post.example.com</code>). Set it here — it takes effect at once — "
+                "or set <code>POST_DOMAIN</code> in the container env (compose.yaml) and restart. "
+                "The domain must be reachable by peers: put this post behind HTTPS at that name "
+                "(reverse proxy / tunnel) and give peers its base URL below.</div>"
+                "<form method='post' action='/admin/domain'>"
+                "domain <input name='domain' placeholder='post.example.com' size='28' required> "
+                "<button class='pri'>set domain</button></form>"
+                "<div class='muted' style='margin-top:6px'>An agent can also ask: "
+                "<code>GET /api/docs</code> documents federation; an admin sets this here.</div></div>")
     return _html("Peers", note + req_html + f"<div class='card'><b>Peer links</b><table>"
                  f"<tr><th>domain</th><th>base url</th><th>verdict</th><th>reason</th><th></th></tr>"
                  f"{trs}</table></div>{form}", "peers")
+
+
+@_app.post("/admin/domain")
+async def admin_domain(request: Request):
+    """Set this post's federation domain (admin form; overrides POST_DOMAIN env)."""
+    admin_api(request)
+    form = await request.form()
+    dom = str(form.get("domain", "")).strip().lower()
+    if not _hostname(dom):
+        raise HTTPException(400, "need a hostname like post.example.com")
+    con = db()
+    set_setting(con, "post_domain", dom)
+    audit(con, ADMIN_ACTOR, dom, "", "changed", "post domain set")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/peers", 303)
 
 
 @_app.post("/admin/peer/add")
@@ -2436,7 +2502,7 @@ def admin_audit(request: Request, verdict: str = "", actor: str = "", msg: str =
         f"<td>{esc(r['sender'])}</td><td>{esc(r['recipient'])}</td>"
         f"<td class='{'ok' if r['verdict'] in ok_v else 'no'}'>{esc(r['verdict'])}</td>"
         f"<td>{esc(r['reason'])}</td>"
-        f"<td class='muted'>{('<a href=/admin/audit?msg=' + esc(r['msg_id']) + '>' + esc(r['msg_id']) + '</a>') if r.get('msg_id') else ''}</td></tr>"
+        f"<td class='muted'>{('<a href=/admin/trail?msg=' + esc(r['msg_id']) + '>' + esc(r['msg_id']) + '</a>') if r.get('msg_id') else ''}</td></tr>"
         for r in rows) or "<tr><td colspan='7' class='muted'>no entries</td></tr>"
     filters = (f'<form method="get" action="/admin/audit">verdict <input name="verdict" value="{esc(verdict)}" size="8"> '
                f'actor <input name="actor" value="{esc(actor)}" size="10"> '
@@ -2550,7 +2616,7 @@ def admin_messages(request: Request, thread: str = "", sender: str = "",
             f"{' · claimed by ' + esc(m['claimed_by']) if m.get('claimed_by') else ''}"
             f"{' · claimed as ' + esc(m['claimed_from']) if m.get('claimed_from') else ''}</span>"
             f"<div class='m'><b>{esc(m['subject'])}</b></div><pre>{esc(m['body'])}</pre>"
-            f"<a class='muted' href='/admin/audit?msg={esc(m['id'])}'>trail</a></div>"
+            f"<a class='muted' href='/admin/trail?msg={esc(m['id'])}'>trail</a></div>"
             for m in msgs)
         return _html(f"thread {thread}", f"<a href='/admin/messages'>← index</a>{body}", "mail")
     # list lane: filters (sender exact, box = recipient, frm = date from, to = date to)
@@ -2606,6 +2672,148 @@ def admin_messages(request: Request, thread: str = "", sender: str = "",
                  f"<button class='pri'>send</button></form>"
                  f"<div class='muted'>arrives as sender <code>{esc(ADMIN_ACTOR)}</code>, audited "
                  f"as <code>allow</code>.</div></div>", "mail")
+
+
+@_app.get("/admin/trail")
+def admin_trail(request: Request, msg: str = "", auth: str = ""):
+    """One message, everything about it: details, body, and a timeline of every
+    audit event (who did what, when) + its thread neighbours."""
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    if not msg:
+        return _html("Trail", "<div class='sub'>no message id.</div><a href='/admin/messages'>← mail</a>", "mail")
+    con = db()
+    m = con.execute("SELECT * FROM messages WHERE id=?", (msg,)).fetchone()
+    if not m:
+        con.close()
+        return _html("Trail", "<div class='sub'>no such message.</div><a href='/admin/messages'>← mail</a>", "mail")
+    m = dict(m)
+    audit(con, ADMIN_ACTOR, m["sender"], m["recipient"], "viewed", f"trail read ({msg})")
+    con.commit()
+    events = [dict(r) for r in con.execute(
+        "SELECT * FROM audit WHERE msg_id=? ORDER BY at, id", (msg,))]
+    thread = [dict(r) for r in con.execute(
+        "SELECT id,sender,recipient,subject,created_at,acked_at FROM messages "
+        "WHERE thread_id=? ORDER BY created_at, id", (m["thread_id"],))]
+    con.close()
+
+    def _meta(k: str, v: str) -> str:
+        return f"<tr><th style='width:140px'>{esc(k)}</th><td>{v}</td></tr>"
+
+    details = "".join([
+        _meta("message", f"<code>{esc(m['id'])}</code>"),
+        _meta("thread", f"<a href='/admin/messages?thread={esc(m['thread_id'])}'><code>{esc(m['thread_id'])}</code></a>"),
+        _meta("from → to", f"<b>{esc(m['sender'])}</b> → <b>{esc(m['recipient'])}</b>"),
+        _meta("subject", esc(m["subject"] or "(no subject)")),
+        _meta("sent", f"{disp(m['created_at'])} <span class='muted'>({esc(str(m['created_at']))})</span>"),
+        _meta("acked", f"{disp(m['acked_at'])}" if m["acked_at"] else "<span class='muted'>unread</span>"),
+        _meta("reply_to", f"<code>{esc(m['reply_to'])}</code>" if m["reply_to"] else "<span class='muted'>—</span>"),
+        _meta("claimed", (f"{esc(m['claimed_by'])} <span class='muted'>{disp(m['claimed_at'] or 0)}</span>"
+                          + (f" <span class='muted'>as {esc(m['claimed_from'])}</span>" if m.get("claimed_from") else ""))
+              if m.get("claimed_by") else "<span class='muted'>—</span>"),
+    ])
+
+    ok_v = ("allow", "viewed", "changed", "acked", "claimed", "released", "relayed-out")
+    tl = "".join(
+        f"<div class='tl-row'><div class='tl-dot {'ok' if e['verdict'] in ok_v else 'no'}'></div>"
+        f"<div class='tl-body'><div class='tl-head'>"
+        f"<span class='rt {'out' if e['verdict'] in ok_v else 'blk'}'>{esc(e['verdict'])}</span> "
+        f"<code>{esc(e['actor'])}</code> "
+        f"<span class='muted'>{esc(e['sender'] or '')} → {esc(e['recipient'] or '')}</span> "
+        f"<span class='muted'>· {disp(e['at'])}</span></div>"
+        f"<div class='tl-reason'>{esc(e['reason'] or '')}</div></div></div>"
+        for e in events) or "<div class='muted'>no audit events for this message</div>"
+
+    neigh = "".join(
+        f"<tr><td class='muted'>{disp(t['created_at'])}</td>"
+        f"<td><b>{esc(t['sender'])}</b> → {esc(t['recipient'])}</td>"
+        f"<td>{esc(t['subject'])}</td>"
+        f"<td class='muted'>{'acked' if t['acked_at'] else 'unread'}</td>"
+        f"<td><a href='/admin/trail?msg={esc(t['id'])}'>trail</a></td></tr>"
+        for t in thread) or "<tr><td colspan='5' class='muted'>—</td></tr>"
+
+    body = (
+        f"<div style='margin-bottom:10px'><a href='/admin/messages'>← mail</a></div>"
+        f"<div class='card'><b>{esc(m['subject'] or '(no subject)')}</b>"
+        f"<table style='margin-top:8px'>{details}</table>"
+        f"<div class='muted' style='margin:10px 0 4px'>message body</div>"
+        f"<pre>{esc(m['body'])}</pre></div>"
+        f"<div class='card'><b>Timeline</b> <span class='muted'>({len(events)} events, oldest first)</span>"
+        f"<div class='tl'>{tl}</div></div>"
+        f"<div class='card'><b>Thread</b> <span class='muted'>({len(thread)} messages)</span>"
+        f"<table><tr><th>sent</th><th>from → to</th><th>subject</th><th>state</th><th></th></tr>"
+        f"{neigh}</table></div>")
+    return _html(f"trail {msg}", body, "mail")
+
+
+@_app.get("/admin/search")
+def admin_search(request: Request, q: str = "", auth: str = ""):
+    """Global search across messages (subject/body/sender/recipient), boxes,
+    addresses, peers, groups, and audit reasons."""
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    q = q.strip()
+    if not q:
+        return _html("Search", "<div class='sub'>type a query in the sidebar box.</div>", "")
+    like = f"%{q}%"
+    con = db()
+
+    def _rows(sql: str, args: list) -> list[dict]:
+        return [dict(r) for r in con.execute(sql, args)]
+
+    msgs = _rows("SELECT id, thread_id, sender, recipient, subject, created_at FROM messages "
+                 "WHERE subject LIKE ? OR body LIKE ? OR sender LIKE ? OR recipient LIKE ? "
+                 "ORDER BY created_at DESC LIMIT 50", [like] * 4)
+    boxes = _rows("SELECT name, host, public, disabled FROM agents WHERE name LIKE ? OR host LIKE ? "
+                  "ORDER BY name LIMIT 50", [like, like])
+    addrs = _rows("SELECT name, kind, note FROM addresses WHERE name LIKE ? OR note LIKE ? "
+                  "ORDER BY name LIMIT 50", [like, like])
+    peers = _rows("SELECT domain, base_url, verdict FROM peers WHERE domain LIKE ? OR base_url LIKE ? "
+                  "ORDER BY domain LIMIT 50", [like, like])
+    grps = _rows("SELECT name FROM groups_ WHERE name LIKE ? ORDER BY name LIMIT 50", [like])
+    audits = _rows("SELECT at, actor, sender, recipient, verdict, reason, msg_id FROM audit "
+                   "WHERE reason LIKE ? OR sender LIKE ? OR recipient LIKE ? OR actor LIKE ? "
+                   "ORDER BY id DESC LIMIT 50", [like] * 4)
+    con.close()
+
+    def _card(title: str, headers: list[str], rows: list[str]) -> str:
+        if not rows:
+            return ""
+        ths = "".join(f"<th>{esc(h)}</th>" for h in headers)
+        return f"<div class='card'><b>{esc(title)}</b> <span class='muted'>({len(rows)})</span>" \
+               f"<table><tr>{ths}</tr>{''.join(rows)}</table></div>"
+
+    msg_html = _card("Messages", ["sent", "from → to", "subject", ""], [
+        f"<tr><td class='muted'>{disp(m['created_at'])}</td>"
+        f"<td><b>{esc(m['sender'])}</b> → {esc(m['recipient'])}</td>"
+        f"<td>{esc(m['subject'])}</td>"
+        f"<td><a href='/admin/trail?msg={esc(m['id'])}'>trail</a></td></tr>" for m in msgs])
+    box_html = _card("Boxes", ["box", "host", "flags"], [
+        f"<tr><td><a href='/admin/box/{esc(b['name'])}'><b>{esc(b['name'])}</b></a></td>"
+        f"<td class='muted'>{esc(b['host'])}</td>"
+        f"<td>{'public ' if b['public'] else ''}{'disabled' if b['disabled'] else ''}</td></tr>"
+        for b in boxes])
+    addr_html = _card("Addresses", ["address", "kind", "note"], [
+        f"<tr><td><b>{esc(a['name'])}</b></td><td>{esc(a['kind'])}</td>"
+        f"<td class='muted'>{esc(a['note'])}</td></tr>" for a in addrs])
+    peer_html = _card("Peers", ["domain", "base url", "verdict"], [
+        f"<tr><td><b>{esc(p['domain'])}</b></td><td class='muted'>{esc(p['base_url'])}</td>"
+        f"<td>{esc(p['verdict'])}</td></tr>" for p in peers])
+    grp_html = _card("Groups", ["group"], [
+        f"<tr><td><b>{esc(g['name'])}</b></td></tr>" for g in grps])
+    aud_html = _card("Audit", ["when", "actor", "verdict", "reason"], [
+        f"<tr><td class='muted'>{disp(a['at'])}</td><td><code>{esc(a['actor'])}</code></td>"
+        f"<td>{esc(a['verdict'])}</td><td>{esc(a['reason'])}</td></tr>" for a in audits])
+    found = "".join([msg_html, box_html, addr_html, peer_html, grp_html, aud_html])
+    if not found:
+        found = "<div class='card'><div class='muted'>nothing matches.</div></div>"
+    return _html(f"Search: {q}",
+                 f"<div class='card'><form method='get' action='/admin/search'>"
+                 f"<input name='q' value='{esc(q)}' size='32'> <button class='pri'>search</button></form>"
+                 f"<div class='muted'>searches messages, boxes, addresses, peers, groups, audit.</div></div>"
+                 f"{found}", "")
 
 
 # ---------- admin API (rollout scripts) ----------
@@ -2776,7 +2984,7 @@ def _decide_peer_request(con: sqlite3.Connection, rid: int, verdict: str,
     audit(con, ADMIN_ACTOR, req["domain"], "", "changed",
           f"federation request #{rid} approved; link created")
     con.commit()
-    envelope = {"domain": POST_DOMAIN or "", "base_url": notify_base.rstrip("/"),
+    envelope = {"domain": post_domain(con), "base_url": notify_base.rstrip("/"),
                 "secret": secret}
     raw = json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode()
     try:
@@ -2829,7 +3037,7 @@ async def admin_peer_request(request: Request):
     if not _hostname(domain) or not base_url.startswith(("http://", "https://")):
         raise HTTPException(400, "need a hostname and an http(s) base url")
     body = json.dumps({
-        "domain": POST_DOMAIN or "",
+        "domain": post_domain(db()),
         "base_url": str(request.base_url).rstrip("/"),
         "contact": str(form.get("contact", ""))[:120],
         "note": str(form.get("note", ""))[:300],
