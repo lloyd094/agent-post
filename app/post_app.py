@@ -111,6 +111,12 @@ CREATE TABLE IF NOT EXISTS peers(
   domain TEXT PRIMARY KEY, base_url TEXT NOT NULL, secret TEXT NOT NULL,
   verdict TEXT NOT NULL CHECK(verdict IN ('allow','deny')) DEFAULT 'allow',
   reason TEXT DEFAULT '', changed_at INTEGER);
+CREATE TABLE IF NOT EXISTS addresses(
+  name TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('group','forward')),
+  note TEXT DEFAULT '', created_at INTEGER);
+CREATE TABLE IF NOT EXISTS addr_targets(
+  address TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY(address, target));
 """
 
 
@@ -128,6 +134,11 @@ def init_db() -> None:
     cols = {r["name"] for r in con.execute("PRAGMA table_info(agents)")}
     if "public" not in cols:
         con.execute("ALTER TABLE agents ADD COLUMN public INTEGER DEFAULT 0")
+    # addresses: opt-in public front door; existing address rows default closed
+    acols = {r["name"] for r in con.execute("PRAGMA table_info(addresses)")}
+    if "public" not in acols:
+        con.execute("ALTER TABLE addresses ADD COLUMN public INTEGER DEFAULT 0")
+    # one address cannot shadow a box name (and vice versa) — check at use time
     con.commit()
     con.close()
 
@@ -238,7 +249,11 @@ def check_route(sender: str, recipient: str) -> tuple[bool, str]:
 
 
 def _expand_target(target: str) -> list[str]:
-    """'name' -> [name]; '@g' -> member list. Raises ValueError on unknown."""
+    """'name' -> [name]; '@g' -> member list. Raises ValueError on unknown.
+
+    Named addresses (group/forward) are resolved later, in api_send, so the
+    send path can keep the alias as the addressed name and bounce per leaf.
+    """
     if target.startswith("@"):
         con = db()
         rows = [r["name"] for r in con.execute("SELECT name FROM members WHERE grp=?",
@@ -248,6 +263,53 @@ def _expand_target(target: str) -> list[str]:
             raise ValueError(f"no such group or empty group: {target}")
         return rows
     return [target]
+
+
+# ---------- named addresses (group / forward) ----------
+
+ADDR_KINDS = ("group", "forward")
+ADDR_SLUG = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def address_by_name(con: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM addresses WHERE name=?", (name,)).fetchone()
+
+
+def _resolve_recipients(con: sqlite3.Connection, name: str, seen: set | None = None) -> list[str]:
+    """Resolve a recipient name (box or named address) to local boxes, depth-first.
+
+    group  -> every target is a box or another address; expands transitively.
+    forward -> the targets it points at (a single box, or a group, or a chain).
+    Boxes are the leaves; unknown names raise ValueError (never silently drop).
+    """
+    seen = set() if seen is None else seen
+    if name in seen:
+        raise ValueError(f"address cycle at {name}")
+    seen.add(name)
+    if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+        return [name]
+    addr = address_by_name(con, name)
+    if not addr:
+        raise ValueError(f"no such box or address: {name}")
+    targets = [r["target"] for r in con.execute(
+        "SELECT target FROM addr_targets WHERE address=? ORDER BY target", (name,))]
+    if not targets:
+        raise ValueError(f"address {name} has no targets")
+    out: list[str] = []
+    for t in targets:
+        for b in _resolve_recipients(con, t, set(seen)):
+            if b not in out:
+                out.append(b)
+    return out
+
+
+def _is_public_leaf(con: sqlite3.Connection, name: str) -> bool:
+    """True only when the address itself (or a box) is explicitly flagged public."""
+    row = address_by_name(con, name)
+    if row:
+        return bool(row["public"])
+    box = con.execute("SELECT public FROM agents WHERE name=?", (name,)).fetchone()
+    return bool(box and box["public"])
 
 
 # ---------- federation (peer posts, whitelist-only) ----------
@@ -299,7 +361,8 @@ def esc(v) -> str:
 
 
 def page(title: str, body: str, nav_active: str = "") -> str:
-    tabs = [("boxes", "Boxes", "/admin"), ("routes", "Routes", "/admin/routes"),
+    tabs = [("boxes", "Boxes", "/admin"), ("addresses", "Addresses", "/admin/addresses"),
+            ("routes", "Routes", "/admin/routes"),
             ("groups", "Groups", "/admin/groups"), ("peers", "Peers", "/admin/peers"),
             ("audit", "Audit", "/admin/audit"), ("mail", "Mail", "/admin/messages")]
     bar = "".join(
@@ -457,6 +520,7 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
     delivered: list = []
     bounced: list = list(errors)
     con = db()
+    done: set[str] = set()  # leaf boxes already delivered to in this send
     for t in targets:
         box, domain = split_address(t)
         if domain and domain != POST_DOMAIN:
@@ -478,17 +542,28 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
             audit(con, sender, sender, t, "relayed-out", f"peer={domain}")
             delivered.append({"to": t, "relayed": True, "peer_id": info})
             continue
-        ok, why = check_route(sender, box)
-        if not ok:
-            audit(con, sender, sender, t, "deny", why)
-            bounced.append({"to": t, "reason": why})
+        # local: resolve a named address (group/forward) to its leaf boxes
+        try:
+            leaves = _resolve_recipients(con, box)
+        except ValueError as e:
+            audit(con, sender, sender, t, "deny", str(e))
+            bounced.append({"to": t, "reason": str(e)})
             continue
-        mid = uuid.uuid4().hex[:12]
-        con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
-                    "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
-                    (mid, sender, box, subject, body, thread_id, reply_to, now()))
-        audit(con, sender, sender, box, "allow", subject)
-        delivered.append({"to": box, "id": mid})
+        for leaf in leaves:
+            if leaf in done:
+                continue
+            ok, why = check_route(sender, leaf)
+            if not ok:
+                audit(con, sender, sender, t, "deny", why)
+                bounced.append({"to": t, "leaf": leaf, "reason": why})
+                continue
+            done.add(leaf)
+            mid = uuid.uuid4().hex[:12]
+            con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                        "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                        (mid, sender, leaf, subject, body, thread_id, reply_to, now()))
+            audit(con, sender, sender, leaf, "allow", f"{subject} (via {box})" if leaf != box else subject)
+            delivered.append({"to": leaf, "id": mid})
     con.commit()
     con.close()
     if not delivered:
@@ -527,7 +602,8 @@ async def api_relay(request: Request, x_post_signature: str = Header(default="")
         con.commit()
         con.close()
         raise HTTPException(403, "bad signature")
-    if not con.execute("SELECT 1 FROM agents WHERE name=?", (to_box,)).fetchone():
+    if not con.execute("SELECT 1 FROM agents WHERE name=?", (to_box,)).fetchone() \
+            and not address_by_name(con, to_box):
         audit(con, "relay", frm, to_box, "deny", "no such box")
         con.commit()
         con.close()
@@ -541,20 +617,31 @@ async def api_relay(request: Request, x_post_signature: str = Header(default="")
         con.commit()
         con.close()
         raise HTTPException(403, f"{to_box} blocks mail from {sender_domain}: {rule['reason']}")
+    try:
+        leaves = _resolve_recipients(con, to_box)
+    except ValueError as e:
+        audit(con, "relay", frm, to_box, "deny", str(e))
+        con.commit()
+        con.close()
+        raise HTTPException(404, str(e))
     body = str(data.get("body", ""))
     if not body.strip() or len(body.encode()) > BODY_MAX:
         con.close()
         raise HTTPException(400 if not body.strip() else 413, "bad body")
     subject = str(data.get("subject", "")).strip()[:SUBJECT_MAX] or "(no subject)"
-    mid = uuid.uuid4().hex[:12]
-    con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
-                "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
-                (mid, frm, to_box, subject, body, str(data.get("thread_id", ""))[:64] or mid,
-                 str(data.get("reply_to", ""))[:64], now()))
-    audit(con, "relay", frm, to_box, "relayed-in", f"peer={sender_domain}")
+    tid = str(data.get("thread_id", ""))[:64] or uuid.uuid4().hex[:12]
+    reply_to = str(data.get("reply_to", ""))[:64]
+    out = []
+    for leaf in leaves:
+        mid = uuid.uuid4().hex[:12]
+        con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                    "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                    (mid, frm, leaf, subject, body, tid, reply_to, now()))
+        audit(con, "relay", frm, leaf, "relayed-in", f"peer={sender_domain}")
+        out.append(mid)
     con.commit()
     con.close()
-    return {"ok": True, "id": mid}
+    return {"ok": True, "id": out[0], "ids": out}
 
 
 def _json_object_body(raw: bytes) -> dict:
@@ -587,19 +674,24 @@ def _intake_allowed(ip: str) -> bool:
 
 @_app.post("/api/intake/{box}")
 async def api_intake(box: str, request: Request):
-    """Anyone can write to a public box (contact@post.example.com) — no key, rate-limited."""
+    """Anyone can write to an explicitly-public address (contact@post.example.com).
+
+    Opt-in only: a name that is not public (unknown, a plain box, or a closed
+    address) answers exactly like a missing route — 404, no hint it exists.
+    """
     box = box.strip().lower()
     ip = (request.client.host if request.client else "?")
     if not _intake_allowed(ip):
         raise HTTPException(429, "too many intake messages; slow down")
     con = db()
-    row = con.execute("SELECT name, public FROM agents WHERE name=?", (box,)).fetchone()
-    if not row:
+    if not _is_public_leaf(con, box):
         con.close()
-        raise HTTPException(404, f"no such box: {box}")
-    if not row["public"]:
+        raise HTTPException(404, "Not Found")
+    try:
+        leaves = _resolve_recipients(con, box)
+    except ValueError:
         con.close()
-        raise HTTPException(403, f"box {box} is not public (no intake)")
+        raise HTTPException(404, "Not Found")
     data = await _json_object(request)
     body = str(data.get("body", ""))
     if not body.strip():
@@ -610,14 +702,18 @@ async def api_intake(box: str, request: Request):
         raise HTTPException(413, f"body exceeds {BODY_MAX} bytes")
     subject = str(data.get("subject", "")).strip()[:SUBJECT_MAX] or "(no subject)"
     frm = str(data.get("from", "")).strip()[:80] or "anonymous"
-    mid = uuid.uuid4().hex[:12]
-    con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
-                "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
-                (mid, f"intake:{frm}", box, subject, body, mid, "", now()))
-    audit(con, f"intake:{ip}", frm, box, "intake", subject)
+    tid = uuid.uuid4().hex[:12]
+    out = []
+    for leaf in leaves:
+        mid = uuid.uuid4().hex[:12]
+        con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
+                    "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
+                    (mid, f"intake:{frm}", leaf, subject, body, tid, "", now()))
+        audit(con, f"intake:{ip}", frm, leaf, "intake", f"{subject} (via {box})" if leaf != box else subject)
+        out.append(mid)
     con.commit()
     con.close()
-    return {"ok": True, "id": mid}
+    return {"ok": True, "id": out[0], "ids": out}
 
 
 @_app.get("/api/inbox")
@@ -780,13 +876,14 @@ def admin_home(request: Request, auth: str = ""):
         f"<td><form method='post' action='/admin/box/public' style='display:inline'>"
         f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
         f"<input type='hidden' name='public' value='{'0' if b.get('public') else '1'}'>"
-        f"<button>{'close intake' if b.get('public') else 'open intake'}</button></form>"
+        f"<button>{'close front door' if b.get('public') else 'open front door'}</button></form>"
         f"<form method='post' action='/admin/box/revoke' style='display:inline'>"
         f"<input type='hidden' name='name' value='{esc(b['name'])}'>"
         f"<button>revoke</button></form></td></tr>"
         for b in boxes)
     return _html("Boxes", f"""
-<div class="card"><b>Boxes</b>
+<div class="card"><b>Boxes</b> <span class="muted">front door = public intake, opt-in:
+closed boxes answer 404 at /api/intake, as if nothing is there.</span>
 <table><tr><th>box</th><th>unseen</th><th>since</th><th></th></tr>{rows}</table></div>
 <div class="card"><b>Mint a box</b> <span class="muted">(key is shown once and stored in data/keys.json)</span>
 <form method="post" action="/admin/box/mint">
@@ -859,7 +956,19 @@ def admin_routes(request: Request, auth: str = ""):
     con = db()
     boxes = [r["name"] for r in con.execute("SELECT name FROM agents ORDER BY name")]
     rules = [dict(r) for r in con.execute("SELECT * FROM routes ORDER BY owner, direction, peer, id")]
+    addrs = _address_rows(con)
     con.close()
+    addr_html = ""
+    if addrs:
+        arows = "".join(
+            f"<tr><td><b>{esc(a['name'])}</b></td><td><span class='pill ok'>{esc(a['kind'])}</span></td>"
+            f"<td>{' '.join(f'<code>{esc(t)}</code>' for t in a['targets'])}</td>"
+            f"<td>{'public' if a['public'] else '—'}</td>"
+            f"<td class='muted'>{esc(a['note'])}</td></tr>" for a in addrs)
+        addr_html = (f"<div class='card'><b>Addresses</b> <span class='muted'>mail to a name "
+                     f"resolves to these boxes; manage on <a href='/admin/addresses'>Addresses</a>"
+                     f"</span><table><tr><th>address</th><th>kind</th><th>targets</th><th>front door</th>"
+                     f"<th>note</th></tr>{arows}</table></div>")
     # effective matrix: cell = send(A→B) and receive(A←B)
     head = "<tr><th></th>" + "".join(f"<th>{esc(b)}</th>" for b in boxes) + "</tr>"
     cells = []
@@ -894,7 +1003,7 @@ peer <input name="peer" required placeholder="name, @group, or *"> verdict
 <select name="verdict"><option>allow</option><option>deny</option></select>
 reason <input name="reason" placeholder="why (audited)">
 <button>set</button></form></div>"""
-    return _html("Routes", f"<div class='card'>{legend}{table}</div>"
+    return _html("Routes", f"<div class='card'>{legend}{table}</div>{addr_html}"
                  f"<div class='card'><b>Rules</b><table><tr><th>owner</th><th>dir</th><th>peer</th>"
                  f"<th>verdict</th><th>reason</th><th></th></tr>{rule_rows}</table></div>{form}", "routes")
 
@@ -1041,6 +1150,185 @@ async def admin_peer_remove(request: Request):
     con.commit()
     con.close()
     return RedirectResponse("/admin/peers", 303)
+
+
+# ---------- admin: named addresses (group / forward) ----------
+
+def _validate_address(con: sqlite3.Connection, name: str, kind: str) -> None:
+    if not ADDR_SLUG.fullmatch(name):
+        raise HTTPException(400, "address name must be a slug (a-z0-9_-)")
+    if kind not in ADDR_KINDS:
+        raise HTTPException(400, "kind must be group or forward")
+    if con.execute("SELECT 1 FROM agents WHERE name=?", (name,)).fetchone():
+        raise HTTPException(409, f"{name} is already a box")
+
+
+def _set_targets(con: sqlite3.Connection, address: str, targets: list[str]) -> None:
+    """Replace an address's target set; validate every target exists (box or address)."""
+    con.execute("DELETE FROM addr_targets WHERE address=?", (address,))
+    for t in targets:
+        t = t.strip().lower()
+        if not t:
+            continue
+        if t == address:
+            raise HTTPException(400, "an address cannot target itself")
+        if not con.execute("SELECT 1 FROM agents WHERE name=?", (t,)).fetchone() \
+                and not address_by_name(con, t):
+            raise HTTPException(400, f"no such box or address: {t}")
+        con.execute("INSERT OR IGNORE INTO addr_targets(address,target) VALUES(?,?)", (address, t))
+
+
+def _address_rows(con: sqlite3.Connection) -> list[dict]:
+    out = []
+    for a in con.execute("SELECT * FROM addresses ORDER BY name"):
+        d = dict(a)
+        d["targets"] = [r["target"] for r in con.execute(
+            "SELECT target FROM addr_targets WHERE address=? ORDER BY target", (a["name"],))]
+        out.append(d)
+    return out
+
+
+@_app.get("/admin/addresses")
+def admin_addresses(request: Request, auth: str = ""):
+    ok, resp = admin_gate(request, auth)
+    if resp is not None or not ok:
+        return resp if resp is not None else ok
+    con = db()
+    addrs = _address_rows(con)
+    con.close()
+    out = "".join(
+        f"<div class='card'><b>{esc(a['name'])}</b> <span class='pill ok'>{esc(a['kind'])}</span>"
+        + (" <span class='pill ok'>public</span>" if a["public"] else "")
+        + f" <span class='muted'>{esc(a['note'])}</span><br>"
+        + " ".join(f"<code>{esc(t)}</code>" for t in a["targets"])
+        + f"""<form method='post' action='/admin/address/targets' style='margin-top:4px'>
+<input type='hidden' name='name' value='{esc(a['name'])}'>
+targets <input name='targets' value='{esc(','.join(a['targets']))}' size='40'>
+<button>save</button></form>
+<form method='post' action='/admin/address/public' style='display:inline'>
+<input type='hidden' name='name' value='{esc(a['name'])}'>
+<input type='hidden' name='public' value='{'0' if a['public'] else '1'}'>
+<button>{'close public' if a['public'] else 'make public'}</button></form>
+<form method='post' action='/admin/address/delete' style='display:inline'>
+<input type='hidden' name='name' value='{esc(a['name'])}'><button>delete</button></form></div>"""
+        for a in addrs) or "<div class='card'><span class='muted'>no addresses yet.</span></div>"
+    return _html("Addresses", out + """<div class="card"><b>New address</b>
+<form method="post" action="/admin/address/new">
+name <input name="name" required pattern="[a-z0-9_-]+" placeholder="agents">
+kind <select name="kind"><option>group</option><option>forward</option></select>
+note <input name="note" placeholder="what it is for">
+targets <input name="targets" placeholder="atlas,rook" size="30">
+<button class="pri">create</button></form>
+<div class="muted">group: mail to the name reaches every target. forward: mail to the name is
+delivered to its target(s) — the name itself never holds mail. Targets may be boxes or other
+addresses. Public is opt-in: a non-public address answers 404 at the front door.</div></div>""",
+                 "addresses")
+
+
+@_app.post("/admin/address/new")
+async def admin_address_new(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    kind = str(form.get("kind", "")).strip()
+    note = str(form.get("note", "")).strip()[:120]
+    targets = [t for t in str(form.get("targets", "")).split(",") if t.strip()]
+    con = db()
+    _validate_address(con, name, kind)
+    con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES(?,?,?,?,0)",
+                (name, kind, note, now()))
+    try:
+        _set_targets(con, name, targets)
+    except HTTPException:
+        con.close()
+        raise
+    audit(con, ADMIN_ACTOR, name, ",".join(targets), "changed", f"address created ({kind})")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/addresses", 303)
+
+
+@_app.post("/admin/address/targets")
+async def admin_address_targets(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    targets = [t for t in str(form.get("targets", "")).split(",") if t.strip()]
+    con = db()
+    if not address_by_name(con, name):
+        con.close()
+        raise HTTPException(404, f"no such address: {name}")
+    _set_targets(con, name, targets)
+    audit(con, ADMIN_ACTOR, name, ",".join(targets), "changed", "address targets set")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/addresses", 303)
+
+
+@_app.post("/admin/address/public")
+async def admin_address_public(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    public = 1 if str(form.get("public", "0")) == "1" else 0
+    con = db()
+    if address_by_name(con, name):
+        con.execute("UPDATE addresses SET public=? WHERE name=?", (public, name))
+        audit(con, ADMIN_ACTOR, name, "", "changed",
+              "public intake opened" if public else "public intake closed")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/addresses", 303)
+
+
+@_app.post("/admin/address/delete")
+async def admin_address_delete(request: Request):
+    admin_api(request)
+    form = await request.form()
+    name = str(form.get("name", "")).strip().lower()
+    con = db()
+    con.execute("DELETE FROM addr_targets WHERE address=?", (name,))
+    con.execute("DELETE FROM addresses WHERE name=?", (name,))
+    audit(con, ADMIN_ACTOR, name, "", "changed", "address deleted")
+    con.commit()
+    con.close()
+    return RedirectResponse("/admin/addresses", 303)
+
+
+@_app.post("/api/admin/address")
+async def api_admin_address(request: Request, x_post_token: str = Header(default="")):
+    """Scriptable address: {name, kind, targets:[..], public?, note?}. kind='delete' removes it."""
+    if not _token_eq(x_post_token, POST_TOKEN):
+        raise HTTPException(403, "admin seat only")
+    data = await _json_object(request)
+    name = str(data.get("name", "")).strip().lower()
+    kind = str(data.get("kind", "group")).strip()
+    con = db()
+    if kind == "delete":
+        con.execute("DELETE FROM addr_targets WHERE address=?", (name,))
+        con.execute("DELETE FROM addresses WHERE name=?", (name,))
+        audit(con, ADMIN_ACTOR, name, "", "changed", "address deleted via api")
+        con.commit()
+        con.close()
+        return {"ok": True, "removed": name}
+    if address_by_name(con, name):
+        con.execute("UPDATE addresses SET kind=?, note=?, public=? WHERE name=?",
+                    (kind, str(data.get("note", ""))[:120], 1 if data.get("public") else 0, name))
+    else:
+        _validate_address(con, name, kind)
+        con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES(?,?,?,?,?)",
+                    (name, kind, str(data.get("note", ""))[:120], now(),
+                     1 if data.get("public") else 0))
+    targets = data.get("targets")
+    if targets is not None:
+        if not isinstance(targets, list):
+            con.close()
+            raise HTTPException(400, "targets must be a list")
+        _set_targets(con, name, [str(t) for t in targets])
+    audit(con, ADMIN_ACTOR, name, ",".join(targets or []), "changed", f"address {kind} via api")
+    con.commit()
+    con.close()
+    return {"ok": True, "name": name, "kind": kind}
 
 
 # ---------- admin: groups ----------

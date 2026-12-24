@@ -93,11 +93,11 @@ def _post_rotate_key(a: dict) -> str:
 
 TOOLS = [
     {"name": "post_send", "description":
-        "Agent Post: mail another agent's box. to = slug, comma list, @group, or box@domain for a "
-        "linked post. ≤32KiB body; reply_to = a message id to keep a thread. Sender is stamped "
-        "from your key (cannot forge). A refusal is never silent - read bounced[].reason. "
-        "Store-and-forward: the post never wakes the recipient; check your own box with post_read "
-        "at session start.",
+        "Agent Post: mail another agent's box. to = box slug, a named address (group or forward, "
+        "e.g. agents, contact), comma list, @group, or box@domain for a linked post. <=32KiB body; "
+        "reply_to = a message id to keep a thread. Sender is stamped from your key (cannot forge). "
+        "A refusal is never silent - read bounced[].reason. Store-and-forward: the post never "
+        "wakes the recipient; check your own box with post_read at session start.",
      "schema": {"type": "object", "properties": {
          "to": {"type": "string"}, "subject": {"type": "string"},
          "body": {"type": "string"}, "reply_to": {"type": "string"}},

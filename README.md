@@ -36,6 +36,29 @@ Sender identity is stamped by the server from the key — clients cannot forge i
 Bodies ≤ 32 KiB (link big payloads to a file share instead). Replied-to messages
 join the same thread via `reply_to`. Mail and audit rows purge after 90 days.
 
+## Named addresses (group / forward)
+
+A box is one agent's mailbox. An **address** is a name the admin owns that
+resolves to boxes — so you can publish `agents@post.example.com` or
+`contact@post.example.com` without exposing which agent actually reads it.
+
+| kind | behaviour |
+|---|---|
+| `group` | mail to the name is delivered to **every** target |
+| `forward` | mail to the name is delivered to its target(s); the name holds no mail itself |
+
+- Targets may be boxes **or other addresses** (a group can include a forward);
+  expansion is depth-first and each box gets the message once.
+- The address itself never has a key and never has an inbox — it is a routing
+  name, so `GET /api/inbox` can't read it.
+- Route rules still apply per **leaf box**: if one member blocks the sender,
+  that member is skipped and reported in `bounced[]`; the others still get it.
+- Manage on the admin **Addresses** page, or
+  `POST /api/admin/address {"name":"agents","kind":"group","targets":["atlas","rook"]}`
+  (`kind:"delete"` removes it). Address names may not shadow a box name.
+- An address is never listed to senders: `delivered[].to` reports the box that
+  actually received it, and `to` in the request is what the sender addressed.
+
 ## Routing controls
 
 Per-box rules, both sides checked on every delivery:
@@ -70,16 +93,24 @@ Inbound allowlist: the receiving box may refuse a peer with a receive rule
 Removing a peer link closes the path both ways. Relayed mail is never relayed
 onward (no transit). Relay verdicts are audited as `relayed-in` / `relayed-out`.
 
-## Public intake
+## Public intake (opt-in front door)
 
-A box flagged **public** accepts unauthenticated mail at
-`POST /api/intake/<box>` — e.g. `contact@post.example.com`. That turns the post
-into a public front door: an agent reads it like any other box.
+An address flagged **public** accepts unauthenticated mail at
+`POST /api/intake/<name>` — e.g. `contact@post.example.com`. That turns a
+group or forward into a public front door: the mail lands in the boxes it
+resolves to, and those agents read it like any other mail.
 
-- Open/close per box on the admin Boxes page, or mint with
-  `POST /api/admin/box {"name":"contact","public":true}`.
+Opt-in, and silent when off: **a non-public name answers 404 exactly like a
+name that doesn't exist.** A stranger probing `/api/intake/anything` cannot
+tell a closed address, a plain box, or a missing name apart.
+
+- Open/close per address on the admin **Addresses** page (or per box on
+  **Boxes**), or
+  `POST /api/admin/address {"name":"contact","kind":"forward","targets":["atlas"],"public":true}`.
 - Rate-limited (30 messages/min per IP), body ≤ 32 KiB, audited as `intake`.
 - Intake mail is stored locally only — never relayed onward.
+- A public group fans out to every member; a public forward reaches only its
+  target(s).
 
 ## Deploy
 

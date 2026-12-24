@@ -150,10 +150,10 @@ with TestClient(post_app._app) as c:
     ADH = {"X-Post-Token": "test-admin-token"}
     c.cookies.set(post_app.POST_COOKIE, "test-admin-token")
 
-    # a box that is NOT public refuses intake
+    # a box that is NOT public is invisible at the front door (404, not 403)
     r = c.post("/api/intake/rook", json={"from": "visitor", "body": "hello"})
-    check("intake on non-public box 403", r.status_code == 403, f"{r.status_code} {r.text[:80]}")
-    # unknown box 404
+    check("intake on non-public box 404", r.status_code == 404, f"{r.status_code} {r.text[:80]}")
+    # unknown box 404 — same answer, no hint
     r = c.post("/api/intake/nosuch", json={"from": "v", "body": "hi"})
     check("intake unknown box 404", r.status_code == 404, f"{r.status_code}")
     # open intake on atlas via admin api
@@ -176,12 +176,111 @@ with TestClient(post_app._app) as c:
     r = c.post("/admin/box/public", data={"name": "contact", "public": "0"})
     check("close intake 303", r.status_code in (200, 303), r.status_code)
     r = c.post("/api/intake/contact", json={"from": "v", "body": "hi"})
-    check("intake closed 403", r.status_code == 403, r.status_code)
+    check("intake closed 404 (invisible)", r.status_code == 404, r.status_code)
     # the audit log records the intake
     con = post_app.db()
     n = con.execute("SELECT COUNT(*) c FROM audit WHERE verdict='intake'").fetchone()["c"]
     con.close()
     check("intake audited", n == 1, n)
+
+# ---- named addresses: group / forward, plus opt-in public front door
+with TestClient(post_app._app) as c:
+    ADH = {"X-Post-Token": "test-admin-token"}
+    c.cookies.set(post_app.POST_COOKIE, "test-admin-token")
+    keys = json.loads((pathlib.Path(TMP) / "keys.json").read_text())
+    for n in ("alpha", "beta"):
+        c.post("/api/admin/box", headers=ADH, json={"name": n})
+    keys = json.loads((pathlib.Path(TMP) / "keys.json").read_text())
+    AH, BH = {"X-Post-Key": keys["alpha"]}, {"X-Post-Key": keys["beta"]}
+
+    # agents@domain reaches both alpha and beta
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "agents", "kind": "group", "targets": ["alpha", "beta"]})
+    check("create agents group", r.status_code == 200 and r.json().get("ok"), r.text[:120])
+    r = c.post("/api/send", headers=AH, json={"to": "agents", "subject": "hello all", "body": "hi"})
+    d = r.json()
+    got = sorted(x["to"] for x in d.get("delivered", []))
+    check("agents@ reaches both", r.status_code == 200 and got == ["alpha", "beta"], d)
+
+    # second@domain reaches only beta (a forward)
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "second", "kind": "forward", "targets": ["beta"]})
+    check("create second forward", r.status_code == 200, r.text[:120])
+    r = c.post("/api/send", headers=AH, json={"to": "second", "subject": "only b", "body": "hi"})
+    d = r.json()
+    check("second@ reaches only beta", r.status_code == 200
+          and [x["to"] for x in d["delivered"]] == ["beta"], d)
+
+    # contact@ -> alpha only; sender sees the alias, no alpha address revealed in the send
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "front", "kind": "forward", "targets": ["alpha"]})
+    r = c.post("/api/send", headers=BH, json={"to": "front", "subject": "from b", "body": "hi"})
+    d = r.json()
+    check("front@ reaches only alpha", r.status_code == 200
+          and [x["to"] for x in d["delivered"]] == ["alpha"], d)
+
+    # nested: a group whose target is another address
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "everyone", "kind": "group", "targets": ["agents", "second"]})
+    r = c.post("/api/send", headers=AH, json={"to": "everyone", "subject": "nest", "body": "hi"})
+    got = sorted(x["to"] for x in r.json().get("delivered", []))
+    check("nested group expands once per box", got == ["alpha", "beta"], got)
+
+    # a cycle cannot be created via the API (target must already exist)...
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "loop1", "kind": "group", "targets": ["loop2"]})
+    check("dangling address target 400", r.status_code == 400, r.status_code)
+    # ...and a cycle forced into the DB still bounces rather than hanging
+    con = post_app.db()
+    con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES('loop1','group','',1,0)")
+    con.execute("INSERT INTO addresses(name,kind,note,created_at,public) VALUES('loop2','group','',1,0)")
+    con.execute("INSERT INTO addr_targets(address,target) VALUES('loop1','loop2')")
+    con.execute("INSERT INTO addr_targets(address,target) VALUES('loop2','loop1')")
+    con.commit(); con.close()
+    r = c.post("/api/send", headers=AH, json={"to": "loop1", "subject": "x", "body": "y"})
+    check("address cycle bounces (no hang)", r.status_code == 403
+          and "cycle" in json.dumps(r.json()), r.text[:120])
+    c.post("/api/admin/address", headers=ADH, json={"name": "loop1", "kind": "delete"})
+    c.post("/api/admin/address", headers=ADH, json={"name": "loop2", "kind": "delete"})
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "bad", "kind": "group", "targets": ["nosuch"]})
+    check("unknown target 400", r.status_code == 400, r.status_code)
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "selfy", "kind": "forward", "targets": ["selfy"]})
+    check("self-target 400", r.status_code == 400, r.status_code)
+
+    # address name may not shadow a box
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "alpha", "kind": "forward", "targets": ["beta"]})
+    check("address cannot shadow a box", r.status_code == 409, r.status_code)
+
+    # front door: a non-public address is invisible (404), a public one accepts
+    r = c.post("/api/intake/front", json={"from": "visitor", "body": "hello"})
+    check("non-public address 404 at front door", r.status_code == 404, r.status_code)
+    r = c.post("/api/admin/address", headers=ADH,
+               json={"name": "front", "kind": "forward", "targets": ["alpha"], "public": True})
+    check("front marked public", r.status_code == 200, r.text[:100])
+    r = c.post("/api/intake/front", json={"from": "visitor@example.com", "body": "hi there"})
+    check("public forward accepts intake", r.status_code == 200, r.text[:100])
+    inbox = c.get("/api/inbox?unseen=1", headers=AH).json()
+    check("intake mail reached alpha", any(m["subject"] == "(no subject)" for m in inbox["messages"]),
+          inbox.get("count"))
+    # a group marked public fans out to every member
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "agents", "kind": "group", "targets": ["alpha", "beta"], "public": True})
+    r = c.post("/api/intake/agents", json={"from": "stranger", "body": "to the group"})
+    check("public group intake fans out", r.status_code == 200 and len(r.json().get("ids", [])) == 2,
+          r.text[:120])
+
+    # delete the address: name is gone, sending bounces
+    r = c.post("/api/admin/address", headers=ADH, json={"name": "second", "kind": "delete"})
+    check("address delete", r.status_code == 200, r.text[:100])
+    r = c.post("/api/send", headers=AH, json={"to": "second", "subject": "x", "body": "y"})
+    check("deleted address bounces", r.status_code == 403, r.status_code)
+
+    # admin UI page renders
+    r = c.get("/admin/addresses")
+    check("addresses page renders", r.status_code == 200 and "agents" in r.text, r.status_code)
 
 print("----")
 if failures:
