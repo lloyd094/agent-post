@@ -673,6 +673,14 @@ with TestClient(post_app._app) as c:
     r = c.get("/admin")
     check("boxes page links to box page", "/admin/box/alpha" in r.text, r.status_code)
 
+    # ---- reply_to must not let a non-participant join a thread
+    r = c.post("/api/send", headers=AH, json={"to": "alpha", "subject": "solo", "body": "x"})
+    solo_id = r.json()["delivered"][0]["id"]
+    r = c.post("/api/send", headers=RH, json={"to": "alpha", "reply_to": solo_id, "body": "join?"})
+    check("reply_to foreign thread refused 404", r.status_code == 404, f"{r.status_code} {r.text[:120]}")
+    r = c.post("/api/send", headers=AH, json={"to": "alpha", "reply_to": solo_id, "body": "mine"})
+    check("reply_to own message allowed", r.status_code == 200, r.status_code)
+
 print("----")
 if failures:
     print(f"{len(failures)} FAILED")

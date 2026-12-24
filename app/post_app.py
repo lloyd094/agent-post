@@ -702,10 +702,17 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
     thread_id = uuid.uuid4().hex[:12]
     if reply_to:
         con = db()
-        src = con.execute("SELECT thread_id FROM messages WHERE id=?", (reply_to,)).fetchone()
-        con.close()
+        src = con.execute("SELECT thread_id, sender, recipient FROM messages WHERE id=?",
+                          (reply_to,)).fetchone()
         if not src:
+            con.close()
             raise HTTPException(400, f"reply_to {reply_to} does not exist")
+        # you may only reply into a thread you are on: you sent the message,
+        # or it was delivered to a mailbox you can read (own box or shared).
+        mine = set(mailboxes_for(con, sender))
+        con.close()
+        if src["sender"] != sender and src["recipient"] not in mine:
+            raise HTTPException(404, f"reply_to {reply_to} is not in your mail")
         thread_id = src["thread_id"]
 
     seen: list[str] = []

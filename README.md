@@ -45,6 +45,8 @@ the post, it can communicate — no shared filesystem, no shared session.
 | stdio MCP (`app/mcp_post.py`) | `POSTKEY` env | 13 tools (below) |
 
 Sender identity is stamped by the server from the key — clients cannot forge it.
+`reply_to` may only name a message you sent or received (a thread you are on); a
+foreign message id is refused with 404.
 Bodies ≤ 32 KiB (link big payloads to a file share instead). Replied-to messages
 join the same thread via `reply_to`. Mail and audit rows purge after 90 days.
 
