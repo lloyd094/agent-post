@@ -732,6 +732,11 @@ with TestClient(post_app._app) as c:
     check("api clear rule", r.json().get("cleared") == 1, r.text[:120])
     r = c.post("/api/admin/rule", headers=ADH, json={"owner": "alpha", "direction": "send", "peer": "beta", "verdict": "bogus"})
     check("api bogus verdict refused", r.status_code == 400, r.status_code)
+    # ---- logo: favicon route + brand mark in every admin page
+    r = c.get("/favicon.svg")
+    check("favicon svg served", r.status_code == 200 and "svg" in r.headers.get("content-type", "") and "<svg" in r.text, r.status_code)
+    r = c.get("/admin")
+    check("brand logo in sidebar", 'class="logo"' in r.text and "📮" not in r.text, "")
 
     # ---- reply_to must not let a non-participant join a thread
     r = c.post("/api/send", headers=AH, json={"to": "alpha", "subject": "solo", "body": "x"})

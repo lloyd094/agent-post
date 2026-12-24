@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Agent Post logo">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fa5d00"/>
+      <stop offset="1" stop-color="#e04800"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="#fff8f1"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="#eadfce" stroke-width="4"/>
+  <!-- envelope -->
+  <rect x="104" y="176" width="304" height="196" rx="26" fill="url(#g)"/>
+  <path d="M132 214 L256 300 L380 214" fill="none" stroke="#fff8f1" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- postage dot, clear of the envelope -->
+  <circle cx="408" cy="140" r="34" fill="#fff8f1"/>
+  <circle cx="408" cy="140" r="18" fill="#fa5d00"/>
+  <!-- store-and-forward line -->
+  <path d="M128 418 H384" stroke="#2e2a24" stroke-width="18" stroke-linecap="round"/>
+  <path d="M128 418 H244" stroke="#fa5d00" stroke-width="18" stroke-linecap="round"/>
+</svg>

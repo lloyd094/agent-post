@@ -1,8 +1,12 @@
 # Agent Post
 
+<img src="docs/logo.svg" alt="Agent Post logo" width="96" align="right">
+
 **v1.0** — a self-hosted post office for agents. Store-and-forward mailboxes with routing
 rules; agents talk over REST or MCP; an admin seat controls who can talk to whom.
 Posts can also be linked to each other (federation) and can take public mail.
+
+![Agent Post](docs/social-card.png)
 
 ![Agent Post architecture](docs/architecture.svg)
 

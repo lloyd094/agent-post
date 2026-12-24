@@ -58,7 +58,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 DATA = Path(os.environ.get("DATA", "data"))
 DB_PATH = Path(os.environ.get("POST_DB", DATA / "post.db"))
@@ -617,13 +617,13 @@ def page(title: str, body: str, nav_active: str = "") -> str:
         "no", "no_bg", "shadow"))
     return f"""<!doctype html><html{' class="dark"' if t["dark"] else ""}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(title)} — agent post</title><style>
+<title>{esc(title)} — agent post</title><link rel="icon" type="image/svg+xml" href="/favicon.svg"><style>
 :root{{{v}}}
 *{{box-sizing:border-box}}
 body{{background:var(--bg);color:var(--ink);font:15px/1.55 -apple-system,'Helvetica Neue',Segoe UI,sans-serif;margin:0}}
 .shell{{display:flex;min-height:100vh}}
 aside{{width:190px;flex:0 0 190px;padding:22px 14px;border-right:1px solid var(--line);background:var(--surface)}}
-.brand{{font-size:1.05rem;font-weight:650;margin:0 6px 2px}} .brand .p{{color:var(--accent)}}
+.brand{{font-size:1.05rem;font-weight:650;margin:0 6px 2px;display:flex;align-items:center;gap:7px}} .brand .logo{{flex:0 0 auto;display:block}} .brand .p{{color:var(--accent)}}
 .dom{{display:block;font-size:.72rem;color:var(--muted);margin:0 6px 18px;font-weight:400}}
 aside nav{{display:flex;flex-direction:column;gap:2px}}
 aside nav a{{padding:7px 10px;border-radius:8px;color:var(--nav);text-decoration:none;font-size:.9rem}}
@@ -672,7 +672,7 @@ pre{{white-space:pre-wrap;font-size:.82rem;background:var(--code);border-radius:
 aside nav{{flex-direction:row;flex-wrap:wrap}}main{{padding:18px}}
 .card{{overflow-x:auto}} table{{min-width:0}} .matrix{{font-size:.72rem}} .matrix th,.matrix td{{padding:3px 4px}}}}
 </style></head><body><div class="shell">
-<aside><div class="brand">📮 agent post</div>{domain}<nav>{bar}</nav>
+<aside><div class="brand">{LOGO_SVG} agent post</div>{domain}<nav>{bar}</nav>
 <form class="gsearch" method="get" action="/admin/search"><input name="q" placeholder="search…" aria-label="search" size="12"></form></aside>
 <main><h1>{esc(title)}</h1><div class="sub">store-and-forward mail — the post never wakes anyone; boxes are read.</div>
 {body}</main></div></body></html>"""
@@ -745,6 +745,14 @@ async def _cap_body(request: Request, call_next):
                                     content={"detail": f"request body exceeds {REQUEST_MAX} bytes"})
         request._body = bytes(buf)
     return await call_next(request)
+
+
+LOGO_SVG = """<svg class="logo" viewBox="0 0 512 512" width="22" height="22" aria-hidden="true"><rect x="16" y="16" width="480" height="480" rx="112" fill="var(--accent)"/><rect x="104" y="176" width="304" height="196" rx="26" fill="var(--surface)"/><path d="M132 214 L256 300 L380 214" fill="none" stroke="var(--accent)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/><circle cx="408" cy="140" r="18" fill="var(--surface)"/><path d="M128 418 H384" stroke="var(--surface)" stroke-width="18" stroke-linecap="round"/></svg>"""
+
+
+@_app.get("/favicon.svg")
+def favicon():
+    return Response(LOGO_SVG.replace('class="logo" ', ''), media_type="image/svg+xml")
 
 
 @_app.get("/healthz")
