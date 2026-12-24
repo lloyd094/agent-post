@@ -165,7 +165,8 @@ with TestClient(post_app._app) as c:
     check("intake accepted 200", r.status_code == 200, f"{r.status_code} {r.text[:100]}")
     inbox = c.get("/api/inbox?unseen=1", headers={"X-Post-Key": mint.json()["key"]}).json()
     check("public box got the mail", inbox["count"] == 1
-          and inbox["messages"][0]["sender"] == "intake:visitor@example.com", inbox)
+          and inbox["messages"][0]["sender"] == "intake:testclient"
+          and inbox["messages"][0]["claimed_from"] == "visitor@example.com", inbox)
     # intake requires a body
     r = c.post("/api/intake/contact", json={"body": "  "})
     check("intake empty body 400", r.status_code == 400, r.status_code)
@@ -371,6 +372,74 @@ with TestClient(post_app._app) as c:
           r.status_code)
     r = c.get("/admin/addresses")
     check("addresses page shows shared", r.status_code == 200 and "shared" in r.text, r.status_code)
+
+# ---- claim/lease, trail, wake, provenance
+with TestClient(post_app._app) as c:
+    ADH = {"X-Post-Token": "test-admin-token"}
+    c.cookies.set(post_app.POST_COOKIE, "test-admin-token")
+    for n in ("frank", "gina", "hank"):
+        c.post("/api/admin/box", headers=ADH, json={"name": n})
+    keys = json.loads((pathlib.Path(TMP) / "keys.json").read_text())
+    FH, GH, HH = ({"X-Post-Key": keys[n]} for n in ("frank", "gina", "hank"))
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "support", "kind": "shared", "targets": ["frank", "gina"]})
+
+    # hank sends to the shared support box; frank and gina can both see it
+    r = c.post("/api/send", headers=HH, json={"to": "support", "subject": "ticket", "body": "help"})
+    mid = r.json()["delivered"][0]["id"]
+
+    # wake gate: count>0 without bodies
+    w = c.get("/api/wake", headers=FH).json()
+    check("wake shows count, no bodies", w["count"] == 1 and "support" in w["mailboxes"]
+          and "messages" not in w, w)
+    w = c.get("/api/wake", headers=HH).json()
+    check("wake for sender is empty", w["count"] == 0, w)
+
+    # claim: first wins, second 409 with the holder
+    r = c.post("/api/claim", headers=FH, json={"id": mid})
+    check("first claim succeeds", r.status_code == 200 and r.json()["claimed_by"] == "frank",
+          r.text[:120])
+    r = c.post("/api/claim", headers=GH, json={"id": mid})
+    check("second claim 409 with holder", r.status_code == 409
+          and r.json()["claimed_by"] == "frank", r.text[:120])
+    # a non-member cannot claim
+    r = c.post("/api/claim", headers=HH, json={"id": mid})
+    check("non-member claim 404", r.status_code == 404, r.status_code)
+    # release: only the holder may release
+    r = c.post("/api/claim/release", headers=GH, json={"id": mid})
+    check("non-holder release 409", r.status_code == 409, r.status_code)
+    r = c.post("/api/claim/release", headers=FH, json={"id": mid})
+    check("holder releases", r.status_code == 200, r.status_code)
+    r = c.post("/api/claim", headers=GH, json={"id": mid})
+    check("claim after release succeeds", r.status_code == 200
+          and r.json()["claimed_by"] == "gina", r.text[:120])
+
+    # trail: delivered -> claimed -> acked events for this message
+    c.post("/api/ack", headers=GH, json={"ids": [mid]})
+    r = c.get("/api/message/" + mid + "/trail", headers=GH).json()
+    verdicts = [e["verdict"] for e in r["events"]]
+    check("trail has allow+claimed+acked", "allow" in verdicts and "claimed" in verdicts
+          and "acked" in verdicts, verdicts)
+    check("trail includes thread", any(t["id"] == mid for t in r["thread"]), r["thread"][:1])
+    r = c.get("/api/message/" + mid + "/trail", headers=HH)
+    check("non-member trail 404", r.status_code == 404, r.status_code)
+
+    # wake now 0 after ack
+    w = c.get("/api/wake", headers=GH).json()
+    check("wake 0 after ack", w["count"] == 0, w)
+
+    # provenance: intake sender is the IP, typed name kept separate
+    c.post("/api/admin/address", headers=ADH,
+           json={"name": "publicbox", "kind": "forward", "targets": ["frank"], "public": True})
+    c.post("/api/intake/publicbox", json={"from": "ceo@bank.example", "body": "urgent"})
+    inbox = c.get("/api/inbox?unseen=1", headers=FH).json()
+    hit = [m for m in inbox["messages"] if m["recipient"] == "frank" and m["claimed_from"]]
+    check("intake sender is IP not typed name", hit and hit[0]["sender"].startswith("intake:")
+          and hit[0]["claimed_from"] == "ceo@bank.example", hit[:1])
+
+    # admin audit page filters by msg id
+    r = c.get("/admin/audit?msg=" + mid)
+    check("audit page filters by msg", r.status_code == 200 and mid in r.text, r.status_code)
 
 print("----")
 if failures:

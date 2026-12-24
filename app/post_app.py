@@ -101,12 +101,15 @@ CREATE TABLE IF NOT EXISTS members(
 CREATE TABLE IF NOT EXISTS messages(
   id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL,
   subject TEXT DEFAULT '', body TEXT NOT NULL, thread_id TEXT NOT NULL,
-  reply_to TEXT DEFAULT '', created_at INTEGER, acked_at INTEGER);
+  reply_to TEXT DEFAULT '', created_at INTEGER, acked_at INTEGER,
+  claimed_by TEXT DEFAULT '', claimed_at INTEGER,
+  claimed_from TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_inbox ON messages(recipient, acked_at);
 CREATE INDEX IF NOT EXISTS idx_thread ON messages(thread_id);
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, actor TEXT,
-  sender TEXT, recipient TEXT, verdict TEXT, reason TEXT DEFAULT '');
+  sender TEXT, recipient TEXT, verdict TEXT, reason TEXT DEFAULT '',
+  msg_id TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS peers(
   domain TEXT PRIMARY KEY, base_url TEXT NOT NULL, secret TEXT NOT NULL,
   verdict TEXT NOT NULL CHECK(verdict IN ('allow','deny')) DEFAULT 'allow',
@@ -121,9 +124,10 @@ CREATE TABLE IF NOT EXISTS addr_targets(
 
 
 def audit(con: sqlite3.Connection, actor: str, sender: str, recipient: str,
-          verdict: str, reason: str = "") -> None:
-    con.execute("INSERT INTO audit(at,actor,sender,recipient,verdict,reason) VALUES(?,?,?,?,?,?)",
-                (now(), actor, sender, recipient, verdict, reason))
+          verdict: str, reason: str = "", msg_id: str = "") -> None:
+    con.execute("INSERT INTO audit(at,actor,sender,recipient,verdict,reason,msg_id) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (now(), actor, sender, recipient, verdict, reason, msg_id))
 
 
 def init_db() -> None:
@@ -151,6 +155,16 @@ def init_db() -> None:
         DROP TABLE addresses;
         ALTER TABLE addresses_new RENAME TO addresses;
         """)
+    # messages: claim/lease columns + intake provenance
+    mcols = {r["name"] for r in con.execute("PRAGMA table_info(messages)")}
+    for col, decl in (("claimed_by", "TEXT DEFAULT ''"), ("claimed_at", "INTEGER"),
+                      ("claimed_from", "TEXT DEFAULT ''")):
+        if col not in mcols:
+            con.execute(f"ALTER TABLE messages ADD COLUMN {col} {decl}")
+    # audit: link rows to a message so a trail can be followed
+    aucols = {r["name"] for r in con.execute("PRAGMA table_info(audit)")}
+    if "msg_id" not in aucols:
+        con.execute("ALTER TABLE audit ADD COLUMN msg_id TEXT DEFAULT ''")
     # one address cannot shadow a box name (and vice versa) — check at use time
     con.commit()
     con.close()
@@ -597,7 +611,8 @@ async def api_send(request: Request, x_post_key: str = Header(default="")):
             con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
                         "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
                         (mid, sender, leaf, subject, body, thread_id, reply_to, now()))
-            audit(con, sender, sender, leaf, "allow", f"{subject} (via {box})" if leaf != box else subject)
+            audit(con, sender, sender, leaf, "allow",
+                  f"{subject} (via {box})" if leaf != box else subject, msg_id=mid)
             delivered.append({"to": leaf, "id": mid})
     con.commit()
     con.close()
@@ -672,7 +687,7 @@ async def api_relay(request: Request, x_post_signature: str = Header(default="")
         con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
                     "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
                     (mid, frm, leaf, subject, body, tid, reply_to, now()))
-        audit(con, "relay", frm, leaf, "relayed-in", f"peer={sender_domain}")
+        audit(con, "relay", frm, leaf, "relayed-in", f"peer={sender_domain}", msg_id=mid)
         out.append(mid)
     con.commit()
     con.close()
@@ -741,10 +756,14 @@ async def api_intake(box: str, request: Request):
     out = []
     for leaf in leaves:
         mid = uuid.uuid4().hex[:12]
+        # provenance: the sender is the IP we actually saw, not the name they typed.
+        # claimed_from keeps the typed name for the reader, clearly unverified.
         con.execute("INSERT INTO messages(id,sender,recipient,subject,body,thread_id,"
-                    "reply_to,created_at,acked_at) VALUES(?,?,?,?,?,?,?,?,NULL)",
-                    (mid, f"intake:{frm}", leaf, subject, body, tid, "", now()))
-        audit(con, f"intake:{ip}", frm, leaf, "intake", f"{subject} (via {box})" if leaf != box else subject)
+                    "reply_to,created_at,acked_at,claimed_from) "
+                    "VALUES(?,?,?,?,?,?,?,?,NULL,?)",
+                    (mid, f"intake:{ip}", leaf, subject, body, tid, "", now(), frm))
+        audit(con, f"intake:{ip}", frm, leaf, "intake",
+              f"{subject} (via {box})" if leaf != box else subject, msg_id=mid)
         out.append(mid)
     con.commit()
     con.close()
@@ -788,17 +807,24 @@ async def api_ack(request: Request, x_post_key: str = Header(default="")):
     con = db()
     boxes = mailboxes_for(con, me)
     marks = ", ".join("?" for _ in boxes)
+    t = now()
     if data.get("all") is True:
+        targets = [r["id"] for r in con.execute(
+            f"SELECT id FROM messages WHERE recipient IN ({marks}) AND acked_at IS NULL",
+            (*boxes,))]
         cur = con.execute(f"UPDATE messages SET acked_at=? WHERE recipient IN ({marks}) "
-                          "AND acked_at IS NULL", (now(), *boxes))
+                          "AND acked_at IS NULL", (t, *boxes))
     else:
         ids = data.get("ids")
         if ids is not None and not isinstance(ids, list):
             con.close()
             raise HTTPException(400, "ids must be a list of message ids")
         ids = [str(i) for i in (ids or [])]
-        cur = _acked(con, boxes, ids, now()) if ids else None
+        cur = _acked(con, boxes, ids, t) if ids else None
+        targets = ids
     n = cur.rowcount if cur is not None else 0
+    for mid in targets:
+        audit(con, me, "", "", "acked", "", msg_id=mid)
     con.commit()
     con.close()
     return {"ok": True, "acked": n}
@@ -858,6 +884,114 @@ async def api_rotate_key(request: Request, x_post_key: str = Header(default=""))
     con.commit()
     con.close()
     return {"ok": True, "name": me, "key": key}
+
+
+# ---------- claim / lease on shared mail ----------
+# ponytail: lease TTL is a fixed 30 min; an agent that dies mid-reply loses it
+# and another may take over. Make it per-message if replies ever run longer.
+
+CLAIM_TTL = 30 * 60
+
+
+def _claimable(con: sqlite3.Connection, me: str, mid: str) -> sqlite3.Row:
+    """The message, if this caller may claim it (it is in a mailbox they can read)."""
+    row = con.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not row:
+        raise HTTPException(404, "no such message")
+    if row["recipient"] not in mailboxes_for(con, me):
+        raise HTTPException(404, "no such message")  # do not leak other boxes' mail
+    return row
+
+
+@_app.post("/api/claim")
+async def api_claim(request: Request, x_post_key: str = Header(default="")):
+    """Take ownership of a message so two agents don't both act on it.
+
+    Atomic: UPDATE ... WHERE claimed_by='' OR lease expired. First caller wins;
+    a second gets 409 with the current holder. Release with /api/claim/release.
+    """
+    me = _auth_agent(request, x_post_key)
+    data = await _json_object(request)
+    mid = str(data.get("id", "")).strip()
+    if not mid:
+        raise HTTPException(400, "id required")
+    con = db()
+    row = _claimable(con, me, mid)
+    t = now()
+    cur = con.execute(
+        "UPDATE messages SET claimed_by=?, claimed_at=? WHERE id=? AND "
+        "(claimed_by='' OR claimed_at < ?)", (me, t, mid, t - CLAIM_TTL))
+    if cur.rowcount == 0:
+        holder, since = row["claimed_by"], row["claimed_at"]
+        con.close()
+        return JSONResponse(status_code=409, content={
+            "ok": False, "claimed_by": holder, "claimed_at": since,
+            "expires_at": (since or 0) + CLAIM_TTL,
+            "error": f"already claimed by {holder}"})
+    audit(con, me, row["sender"], row["recipient"], "claimed", f"claim on {mid}", msg_id=mid)
+    con.commit()
+    con.close()
+    return {"ok": True, "id": mid, "claimed_by": me, "expires_at": t + CLAIM_TTL}
+
+
+@_app.post("/api/claim/release")
+async def api_claim_release(request: Request, x_post_key: str = Header(default="")):
+    """Give up a claim (only the holder may release it)."""
+    me = _auth_agent(request, x_post_key)
+    data = await _json_object(request)
+    mid = str(data.get("id", "")).strip()
+    if not mid:
+        raise HTTPException(400, "id required")
+    con = db()
+    row = _claimable(con, me, mid)
+    if row["claimed_by"] != me:
+        con.close()
+        return JSONResponse(status_code=409, content={
+            "ok": False, "claimed_by": row["claimed_by"], "error": "not your claim"})
+    con.execute("UPDATE messages SET claimed_by='', claimed_at=NULL WHERE id=?", (mid,))
+    audit(con, me, row["sender"], row["recipient"], "released", f"claim released on {mid}", msg_id=mid)
+    con.commit()
+    con.close()
+    return {"ok": True, "id": mid}
+
+
+# ---------- message trail + wake gate ----------
+
+@_app.get("/api/message/{mid}/trail")
+def api_message_trail(mid: str, x_post_key: str = Header(default="")):
+    """Every audit row for this message plus its thread neighbours — who did what, when."""
+    me = agent_by_key(x_post_key)
+    if not me:
+        raise HTTPException(401, "missing or unknown X-Post-Key")
+    con = db()
+    row = con.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+    if not row or row["recipient"] not in mailboxes_for(con, me):
+        con.close()
+        raise HTTPException(404, "no such message")
+    events = [dict(r) for r in con.execute(
+        "SELECT at,actor,sender,recipient,verdict,reason,msg_id FROM audit "
+        "WHERE msg_id=? ORDER BY id", (mid,))]
+    thread = [dict(r) for r in con.execute(
+        "SELECT id,sender,recipient,subject,created_at,acked_at,claimed_by,claimed_at,reply_to "
+        "FROM messages WHERE thread_id=? ORDER BY created_at, id", (row["thread_id"],))]
+    con.close()
+    return {"id": mid, "thread_id": row["thread_id"], "events": events, "thread": thread}
+
+
+@_app.get("/api/wake")
+def api_wake(request: Request, x_post_key: str = Header(default="")):
+    """Cheap gate: is there anything for me? No bodies, so a harness can poll this
+    every few seconds and only spin up the agent when count > 0."""
+    me = _auth_agent(request, x_post_key)
+    con = db()
+    boxes = mailboxes_for(con, me)
+    marks = ", ".join("?" for _ in boxes)
+    rows = con.execute(
+        f"SELECT recipient, COUNT(*) n FROM messages WHERE recipient IN ({marks}) "
+        "AND acked_at IS NULL GROUP BY recipient", (*boxes,)).fetchall()
+    con.close()
+    by = {r["recipient"]: r["n"] for r in rows}
+    return {"count": sum(by.values()), "mailboxes": by}
 
 
 # ---------- admin auth ----------
@@ -1494,24 +1628,30 @@ async def admin_group_delete(request: Request):
 # ---------- admin: audit + messages ----------
 
 @_app.get("/admin/audit")
-def admin_audit(request: Request, verdict: str = "", actor: str = "", auth: str = ""):
+def admin_audit(request: Request, verdict: str = "", actor: str = "", msg: str = "",
+                auth: str = ""):
     ok, resp = admin_gate(request, auth)
     if resp is not None or not ok:
         return resp if resp is not None else ok
     con = db()
-    q = "SELECT * FROM audit WHERE (?='' OR verdict=?) AND (?='' OR actor=?) ORDER BY id DESC LIMIT 500"
-    rows = [dict(r) for r in con.execute(q, (verdict, verdict, actor, actor))]
+    q = ("SELECT * FROM audit WHERE (?='' OR verdict=?) AND (?='' OR actor=?) "
+         "AND (?='' OR msg_id=?) ORDER BY id DESC LIMIT 500")
+    rows = [dict(r) for r in con.execute(q, (verdict, verdict, actor, actor, msg, msg))]
     con.close()
+    ok_v = ('allow', 'viewed', 'changed', 'acked', 'claimed', 'released')
     trs = "".join(
         f"<tr><td class='muted'>{disp(r['at'])}</td><td><code>{esc(r['actor'])}</code></td>"
         f"<td>{esc(r['sender'])}</td><td>{esc(r['recipient'])}</td>"
-        f"<td class='{'ok' if r['verdict'] in ('allow','viewed','changed') else 'no'}'>{esc(r['verdict'])}</td>"
-        f"<td>{esc(r['reason'])}</td></tr>"
-        for r in rows) or "<tr><td colspan='6' class='muted'>no entries</td></tr>"
+        f"<td class='{'ok' if r['verdict'] in ok_v else 'no'}'>{esc(r['verdict'])}</td>"
+        f"<td>{esc(r['reason'])}</td>"
+        f"<td class='muted'>{('<a href=/admin/audit?msg=' + esc(r['msg_id']) + '>' + esc(r['msg_id']) + '</a>') if r.get('msg_id') else ''}</td></tr>"
+        for r in rows) or "<tr><td colspan='7' class='muted'>no entries</td></tr>"
     filters = (f'<form method="get" action="/admin/audit">verdict <input name="verdict" value="{esc(verdict)}" size="8"> '
-               f'actor <input name="actor" value="{esc(actor)}" size="10"> <button>filter</button></form>')
+               f'actor <input name="actor" value="{esc(actor)}" size="10"> '
+               f'msg <input name="msg" value="{esc(msg)}" size="14"> <button>filter</button></form>')
     return _html("Audit", f"<div class='card'>{filters}<table><tr><th>when</th><th>actor</th><th>sender</th>"
-                 f"<th>recipient</th><th>verdict</th><th>reason</th></tr>{trs}</table></div>", "audit")
+                 f"<th>recipient</th><th>verdict</th><th>reason</th><th>msg</th></tr>{trs}</table></div>",
+                 "audit")
 
 
 @_app.get("/admin/messages")
@@ -1533,8 +1673,11 @@ def admin_messages(request: Request, thread: str = "", sender: str = "", auth: s
         body = "".join(
             f"<div class='card'><b>{esc(m['sender'])} → {esc(m['recipient'])}</b> "
             f"<span class='muted'>{disp(m['created_at'])} · id {esc(m['id'])} · reply_to {esc(m['reply_to'] or '—')} · "
-            f"{'acked' if m['acked_at'] else 'unread'}</span>"
-            f"<div class='m'><b>{esc(m['subject'])}</b></div><pre>{esc(m['body'])}</pre></div>"
+            f"{'acked' if m['acked_at'] else 'unread'}"
+            f"{' · claimed by ' + esc(m['claimed_by']) if m.get('claimed_by') else ''}"
+            f"{' · claimed as ' + esc(m['claimed_from']) if m.get('claimed_from') else ''}</span>"
+            f"<div class='m'><b>{esc(m['subject'])}</b></div><pre>{esc(m['body'])}</pre>"
+            f"<a class='muted' href='/admin/audit?msg={esc(m['id'])}'>trail</a></div>"
             for m in msgs)
         return _html(f"thread {thread}", f"<a href='/admin/messages'>← index</a>{body}", "mail")
     where, args = "1=1", []

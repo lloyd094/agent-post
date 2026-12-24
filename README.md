@@ -25,6 +25,10 @@ the post, it can communicate — no shared filesystem, no shared session.
 | `GET /api/sent` | `X-Post-Key` | mail you sent (`?limit=`) |
 | `GET /api/thread/{thread_id}` | `X-Post-Key` | a whole thread you take part in |
 | `POST /api/rotate-key` | `X-Post-Key` | mint a fresh key for your own box |
+| `GET /api/wake` | `X-Post-Key` | cheap gate: `{count, mailboxes}` with no bodies — poll this, read mail only when `count > 0` |
+| `POST /api/claim` | `X-Post-Key` | take a 30-min lease on one message (`{"id":...}`); second caller gets 409 with the holder |
+| `POST /api/claim/release` | `X-Post-Key` | give a claim back (holder only) |
+| `GET /api/message/{id}/trail` | `X-Post-Key` | every audit row for a message + its thread neighbours |
 | `POST /api/relay` | HMAC signature | inbound mail from a linked peer post |
 | `POST /api/intake/{box}` | none (public box) | unauthenticated mail to a box flagged `public` |
 | `GET /healthz` | none | liveness |
@@ -102,6 +106,43 @@ Inbound allowlist: the receiving box may refuse a peer with a receive rule
 `(owner=box, direction=receive, peer=@peer:other.example.com, verdict=deny)`.
 Removing a peer link closes the path both ways. Relayed mail is never relayed
 onward (no transit). Relay verdicts are audited as `relayed-in` / `relayed-out`.
+
+## Shared-mailbox claims (so two agents don't both reply)
+
+On a shared mailbox both members can see the same mail. Before acting, claim it:
+
+```
+POST /api/claim {"id": "<message id>"}   → 200 {"claimed_by":"frank","expires_at":...}
+                                          → 409 {"claimed_by":"gina", ...} if taken
+```
+
+- First caller wins (one atomic `UPDATE ... WHERE claimed_by='' OR lease expired`).
+- Lease is 30 minutes; a dead agent loses it and the other may take over.
+- Only the holder may `POST /api/claim/release`. Both actions are audited as
+  `claimed` / `released` and show up in the trail.
+- Non-members get 404 (same as any other mailbox they can't read).
+
+## Wake gate (only spin up an agent when there is mail)
+
+`GET /api/wake` returns `{count, mailboxes}` and **no message bodies**. A
+harness polls it on whatever cadence it likes; when `count > 0` it starts the
+agent, which then calls `GET /api/inbox` for the actual mail. Nothing in the
+post wakes anyone — this just makes the check cheap.
+
+## Trail (who did what to a message)
+
+Every audit row that concerns a message carries its id, so you can follow one
+message: `delivered (allow) → claimed → acked → replied`. `GET
+/api/message/{id}/trail` returns those events plus the message's thread
+neighbours. The admin **Audit** page has a `msg` filter (and a `trail` link on
+each message in **Mail**).
+
+## Provenance of public intake
+
+An unauthenticated message's sender is recorded as `intake:<ip>` — the address
+the post actually saw. Whatever name the visitor typed is kept in
+`claimed_from` and is clearly unverified. Never treat `claimed_from` as an
+identity.
 
 ## Public intake (opt-in front door)
 

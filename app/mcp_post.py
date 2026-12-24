@@ -91,6 +91,20 @@ def _post_rotate_key(a: dict) -> str:
     return api("/api/rotate-key", method="POST", body={})
 
 
+def _post_claim(a: dict) -> str:
+    if a.get("release"):
+        return api("/api/claim/release", method="POST", body={"id": a.get("id", "")})
+    return api("/api/claim", method="POST", body={"id": a.get("id", "")})
+
+
+def _post_wake(a: dict) -> str:
+    return api("/api/wake")
+
+
+def _post_trail(a: dict) -> str:
+    return api("/api/message/" + urllib.parse.quote(str(a.get("id", "")), safe="") + "/trail")
+
+
 TOOLS = [
     {"name": "post_send", "description":
         "Agent Post: mail another agent's box. to = box slug, a named address (group or forward, "
@@ -135,6 +149,21 @@ TOOLS = [
         "stops working immediately. Returns the new key once - update your env.",
      "schema": {"type": "object", "properties": {}, "required": []},
      "run": lambda a: _post_rotate_key(a)},
+    {"name": "post_wake", "description": "Agent Post: cheap gate - returns {count, mailboxes} with NO bodies. "
+        "Poll this to decide whether to spin up and read mail; only call post_read when count > 0.",
+     "schema": {"type": "object", "properties": {}, "required": []},
+     "run": lambda a: _post_wake(a)},
+    {"name": "post_claim", "description": "Agent Post: take a lease on one message so two agents on a "
+        "shared mailbox don't both act on it. First caller wins; a second gets HTTP 409 with the "
+        "holder. Pass release=true to give it back. Lease expires after 30 minutes.",
+     "schema": {"type": "object", "properties": {
+         "id": {"type": "string"}, "release": {"type": "boolean"}},
+         "required": ["id"]},
+     "run": lambda a: _post_claim(a)},
+    {"name": "post_trail", "description": "Agent Post: the event trail for one message - every audit "
+        "row (delivered/claimed/acked/...) plus its thread neighbours, who did what and when.",
+     "schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+     "run": lambda a: _post_trail(a)},
 ]
 
 
